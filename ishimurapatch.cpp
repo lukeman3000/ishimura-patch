@@ -132,50 +132,32 @@ struct Config
     int  debugLayer = 0;   // [Advanced] DebugLayer: testing - D3D12's debug layer on, its messages in the log
     struct { char cls[96], fld[96], val[64]; bool cap; } engine[16];   // [Engine] Class.Field = value (cap: only ever lowered)
     int  nEngine = 0;
+    int  autoPool = 1;     // the texture pool cap (AutoPoolWanted); a test run's Engine = 0 switches it off
 };
 static Config g_cfg;
 
-// The pool test (see PoolTestStart): the variants, one per launch, and this launch's.
-struct PoolVariant
+// The test mode (see PoolTestStart): ishimurapatch_test.txt lists the runs,
+// one per launch; this launch's run, and its settings that aren't ini keys.
+struct TestRun
 {
-    const char* name;
-    bool debugLayer;      // D3D12's debug layer on, its messages in the log (needs Windows' Graphics Tools)
-    bool def, host;       // the GPU pool (DEFAULT); the CPU-visible ones (UPLOAD, READBACK)
-    int  kinds;           // into the GPU pool: 1 buffers, 2 textures, 3 both
-    bool noUav;           // no buffers the GPU writes itself (UAV) in the GPU pool
-    int  heapOnly;        // the GPU pool's heaps flagged for one kind: 1 buffers, 2 textures (0: both, as released)
-    bool skipResidency;   // the game's MakeResident / Evict calls leave pooled resources out
-    bool zeroed;          // heaps made without CREATE_NOT_ZEROED
-    bool smallBlocks;     // 16 MB blocks (4 MB CPU-visible) instead of 128 / 32
-    int  maxKB;           // the biggest resource pooled (0: as released, 16 MB)
-    bool noPrewarm;       // no blocks made when the device appears: only once the game asks
-    bool noGrower;        // no blocks made ahead of need: only when a pool runs dry
+    char name[128] = "";
+    bool def = true, host = true;   // PoolGpu, PoolCpu: the GPU pool (DEFAULT); the CPU-visible ones (UPLOAD, READBACK)
+    int  kinds = 3;                 // PoolKinds: into the GPU pool: 1 buffers, 2 textures, 3 both
+    bool noUav = false;             // PoolNoUav: no buffers the GPU writes itself (UAV) in the GPU pool
+    int  heapOnly = 0;              // PoolHeapOnly: the GPU pool's heaps flagged for one kind: 1 buffers, 2 textures
+    bool skipResidency = false;     // SkipResidency: the game's MakeResident / Evict calls leave pooled resources out
+    bool zeroed = false;            // ZeroedHeaps: heaps made without CREATE_NOT_ZEROED
+    bool noPrewarm = false;         // NoPrewarm: no blocks made when the device appears: only once the game asks
+    bool noGrower = false;          // NoGrower: no blocks made ahead of need: only when a pool runs dry
 };
-static const PoolVariant POOL_VARIANTS[] = {
-    //  name                                     debug  def    host   kinds noUav  only resid  zeroed small  maxKB prewarm grower
-    { "the pools as released, with the debug layer", true,  true,  true,  3, false, 0, false, false, false, 0,   false, false },
-    { "the pools as released",                   false, true,  true,  3, false, 0, false, false, false, 0,   false, false },
-    { "GPU pool only",                           false, true,  false, 3, false, 0, false, false, false, 0,   false, false },
-    { "CPU-visible pools only",                  false, false, true,  3, false, 0, false, false, false, 0,   false, false },
-    { "GPU pool, buffers only",                  false, true,  false, 1, false, 0, false, false, false, 0,   false, false },
-    { "GPU pool, textures only",                 false, true,  false, 2, false, 0, false, false, false, 0,   false, false },
-    { "no GPU-written buffers",                  false, true,  true,  3, true,  0, false, false, false, 0,   false, false },
-    { "GPU pool, buffers in buffer-only heaps",  false, true,  false, 1, false, 1, false, false, false, 0,   false, false },
-    { "GPU pool, textures in texture-only heaps", false, true, false, 2, false, 2, false, false, false, 0,   false, false },
-    { "residency calls skip pooled resources",   false, true,  true,  3, false, 0, true,  false, false, 0,   false, false },
-    { "heaps zeroed",                            false, true,  true,  3, false, 0, false, true,  false, 0,   false, false },
-    { "small blocks",                            false, true,  true,  3, false, 0, false, false, true,  0,   false, false },
-    { "small resources only (256 KB)",           false, true,  true,  3, false, 0, false, false, false, 256, false, false },
-    { "no blocks made at startup",               false, true,  true,  3, false, 0, false, false, false, 0,   true,  false },
-    { "no blocks made ahead of need",            false, true,  true,  3, false, 0, false, false, false, 0,   false, true  },
-};
-static const int POOL_TEST_COUNT = sizeof(POOL_VARIANTS) / sizeof(POOL_VARIANTS[0]);
 struct PoolTest
 {
-    int                n = 0, tries = 0;   // this launch's test (1-based) and its attempt
-    const PoolVariant* v = NULL;           // null: no test this launch
-    char               state[MAX_PATH] = {}, out[MAX_PATH] = {};   // the state file; the desktop folder (with its slash)
-    volatile LONG      ended = 0, residencyPooled = 0;
+    int           count = 0, seconds = 300;   // the runs in the file; how long a launch without a crash runs
+    int           n = 0, tries = 0;   // this launch's run (1-based) and its attempt
+    TestRun       run;
+    const TestRun* v = NULL;          // null: no test this launch
+    char          state[MAX_PATH] = {}, out[MAX_PATH] = {};   // the test file; the desktop folder (with its slash)
+    volatile LONG ended = 0, residencyPooled = 0;
 };
 static PoolTest g_pt;
 static void PoolTestStart(const char* gameDir);
@@ -408,63 +390,95 @@ static const char* DEFAULT_INI =
 // Config); live passes the same defaults except Logging, which keeps its
 // last value so a deleted Logging line can't silence a session's log. `c`
 // and `fb` must be different objects. Ranges are checked here, for both.
-static void ReadConfig(Config& c, const Config& fb)
+// ReadKeys reads one file's sections; `over` (a test run's section, every key
+// in one) keeps fb's [Engine] lines, replacing or adding the section's, and
+// Engine = 0 there drops them and the texture pool cap.
+static void ReadKeys(Config& c, const Config& fb, const char* ini, const char* fix, const char* adv, const char* rfx,
+                     const char* fps, const char* eng, bool over)
 {
-    const char* ini = g_files.iniPath;
-    c.suballocate   = GetPrivateProfileIntA(INI_FIX, KEY_SUBALLOCATE, fb.suballocate, ini) ? 1 : 0;
-    c.reflex        = GetPrivateProfileIntA("Reflex", "Reflex", fb.reflex, ini) ? 1 : 0;
-    c.maxFps        = GetPrivateProfileIntA("FrameRate", "MaxFps", fb.maxFps, ini);
-    c.dataReadMBs   = GetPrivateProfileIntA(INI_ADV, "DataReadMBs", fb.dataReadMBs, ini);
-    GetPrivateProfileStringA(INI_FIX, "ToggleKey", fb.toggleKey, c.toggleKey, sizeof(c.toggleKey), ini);
-    c.blockMB       = GetPrivateProfileIntA(INI_FIX, "BlockMB", fb.blockMB, ini);
-    c.prewarmBlocks = GetPrivateProfileIntA(INI_FIX, "PrewarmBlocks", fb.prewarmBlocks, ini);
-    c.maxPoolMB     = GetPrivateProfileIntA(INI_FIX, "MaxPoolMB", fb.maxPoolMB, ini);
-    c.maxResourceKB = GetPrivateProfileIntA(INI_FIX, "MaxResourceKB", fb.maxResourceKB, ini);
-    c.hostBlockMB   = GetPrivateProfileIntA(INI_FIX, "HostBlockMB", fb.hostBlockMB, ini);
-    c.maxHostPoolMB = GetPrivateProfileIntA(INI_FIX, "MaxHostPoolMB", fb.maxHostPoolMB, ini);
-#ifdef TEST_BUILD
-    c.nEngine = 0;
-    if (GetPrivateProfileIntA(INI_FIX, "StreamingFix", 1, ini))
+    c.suballocate   = GetPrivateProfileIntA(fix, KEY_SUBALLOCATE, fb.suballocate, ini) ? 1 : 0;
+    c.reflex        = GetPrivateProfileIntA(rfx, "Reflex", fb.reflex, ini) ? 1 : 0;
+    c.maxFps        = GetPrivateProfileIntA(fps, "MaxFps", fb.maxFps, ini);
+    c.dataReadMBs   = GetPrivateProfileIntA(adv, "DataReadMBs", fb.dataReadMBs, ini);
+    GetPrivateProfileStringA(fix, "ToggleKey", fb.toggleKey, c.toggleKey, sizeof(c.toggleKey), ini);
+    c.blockMB       = GetPrivateProfileIntA(fix, "BlockMB", fb.blockMB, ini);
+    c.prewarmBlocks = GetPrivateProfileIntA(fix, "PrewarmBlocks", fb.prewarmBlocks, ini);
+    c.maxPoolMB     = GetPrivateProfileIntA(fix, "MaxPoolMB", fb.maxPoolMB, ini);
+    c.maxResourceKB = GetPrivateProfileIntA(fix, "MaxResourceKB", fb.maxResourceKB, ini);
+    c.hostBlockMB   = GetPrivateProfileIntA(fix, "HostBlockMB", fb.hostBlockMB, ini);
+    c.maxHostPoolMB = GetPrivateProfileIntA(fix, "MaxHostPoolMB", fb.maxHostPoolMB, ini);
+    c.autoPool = fb.autoPool;
+    if (over)
     {
-        auto& e = c.engine[c.nEngine++];
-        strcpy_s(e.cls, sizeof(e.cls), STREAMING_CLS);
-        STREAMING_FLD.Get(e.fld);
-        strcpy_s(e.val, sizeof(e.val), "0");
-        e.cap = false;
+        memcpy(c.engine, fb.engine, sizeof(c.engine));
+        c.nEngine = fb.nEngine;
+        if (!GetPrivateProfileIntA(eng, "Engine", 1, ini)) { c.nEngine = 0; c.autoPool = 0; }
+    }
+#ifdef TEST_BUILD
+    if (!over)
+    {
+        c.nEngine = 0;
+        if (GetPrivateProfileIntA(fix, "StreamingFix", 1, ini))
+        {
+            auto& e = c.engine[c.nEngine++];
+            strcpy_s(e.cls, sizeof(e.cls), STREAMING_CLS);
+            STREAMING_FLD.Get(e.fld);
+            strcpy_s(e.val, sizeof(e.val), "0");
+            e.cap = false;
+        }
     }
 #else
     {
-        // [Engine]: every "Class.Field = value" line
+        // [Engine]: every "Class.Field = value" line (a run's: replacing the same Class.Field)
         static char sec[8192];
-        DWORD len = GetPrivateProfileSectionA("Engine", sec, sizeof(sec), ini);
-        c.nEngine = 0;
-        for (char* p = sec; len && *p && c.nEngine < 16; p += strlen(p) + 1)
+        DWORD len = GetPrivateProfileSectionA(eng, sec, sizeof(sec), ini);
+        if (!over) c.nEngine = 0;
+        for (char* p = sec; len && *p; p += strlen(p) + 1)
         {
             if (*p == ';' || *p == '#') continue;
-            auto& e = c.engine[c.nEngine];
-            char key[200] = {};
-            if (sscanf_s(p, " %199[^=] = %63s", key, (unsigned)sizeof(key), e.val, (unsigned)sizeof(e.val)) != 2) continue;
+            char key[200] = {}, val[64] = {};
+            if (sscanf_s(p, " %199[^=] = %63s", key, (unsigned)sizeof(key), val, (unsigned)sizeof(val)) != 2) continue;
             for (char* k = key + strlen(key); k > key && (k[-1] == ' ' || k[-1] == '\t'); ) *--k = 0;
             char* dot = strchr(key, '.');
             if (!dot) continue;
             *dot = 0;
+            int i = 0;
+            while (i < c.nEngine && (_stricmp(c.engine[i].cls, key) || _stricmp(c.engine[i].fld, dot + 1))) ++i;
+            if (i == 16) continue;
+            auto& e = c.engine[i];
             strncpy_s(e.cls, sizeof(e.cls), key, _TRUNCATE);
             strncpy_s(e.fld, sizeof(e.fld), dot + 1, _TRUNCATE);
+            strcpy_s(e.val, sizeof(e.val), val);
             e.cap = false;
-            c.nEngine++;
+            if (i == c.nEngine) c.nEngine++;
         }
     }
 #endif
-    c.logging = GetPrivateProfileIntA(INI_ADV, "Logging", fb.logging, ini);
-    c.hitchMs = GetPrivateProfileIntA(INI_ADV, "HitchMs", fb.hitchMs, ini);
-    GetPrivateProfileStringA(INI_ADV, "CaptureKey", fb.captureKey, c.captureKey, sizeof(c.captureKey), ini);
-    c.probe   = GetPrivateProfileIntA(INI_ADV, "Probe", fb.probe, ini) ? 1 : 0;
-    c.raiseDirectQueue = GetPrivateProfileIntA(INI_ADV, "RaiseDirectQueue", fb.raiseDirectQueue, ini) ? 1 : 0;
-    c.subGpuTextures   = GetPrivateProfileIntA(INI_ADV, "SuballocateGpuWrittenTextures", fb.subGpuTextures, ini) ? 1 : 0;
-    c.raiseCopyQueue   = GetPrivateProfileIntA(INI_FIX, "RaiseCopyQueue", fb.raiseCopyQueue, ini) ? 1 : 0;
-    c.crashInfo        = GetPrivateProfileIntA(INI_ADV, "CrashInfo", fb.crashInfo, ini);
-    c.fakeVramMB       = GetPrivateProfileIntA(INI_ADV, "FakeVramMB", fb.fakeVramMB, ini);
-    c.debugLayer       = GetPrivateProfileIntA(INI_ADV, "DebugLayer", fb.debugLayer, ini) ? 1 : 0;
+    c.logging = GetPrivateProfileIntA(adv, "Logging", fb.logging, ini);
+    c.hitchMs = GetPrivateProfileIntA(adv, "HitchMs", fb.hitchMs, ini);
+    GetPrivateProfileStringA(adv, "CaptureKey", fb.captureKey, c.captureKey, sizeof(c.captureKey), ini);
+    c.probe   = GetPrivateProfileIntA(adv, "Probe", fb.probe, ini) ? 1 : 0;
+    c.raiseDirectQueue = GetPrivateProfileIntA(adv, "RaiseDirectQueue", fb.raiseDirectQueue, ini) ? 1 : 0;
+    c.subGpuTextures   = GetPrivateProfileIntA(adv, "SuballocateGpuWrittenTextures", fb.subGpuTextures, ini) ? 1 : 0;
+    c.raiseCopyQueue   = GetPrivateProfileIntA(fix, "RaiseCopyQueue", fb.raiseCopyQueue, ini) ? 1 : 0;
+    c.crashInfo        = GetPrivateProfileIntA(adv, "CrashInfo", fb.crashInfo, ini);
+    c.fakeVramMB       = GetPrivateProfileIntA(adv, "FakeVramMB", fb.fakeVramMB, ini);
+    c.debugLayer       = GetPrivateProfileIntA(adv, "DebugLayer", fb.debugLayer, ini) ? 1 : 0;
+}
+
+static void ReadConfig(Config& c, const Config& fb)
+{
+    ReadKeys(c, fb, g_files.iniPath, INI_FIX, INI_ADV, "Reflex", "FrameRate", "Engine", false);
+    if (g_pt.v)   // a test: the file's [Test] keys (every run), then this run's [RunN], over the ini
+    {
+        char run[16];
+        _snprintf_s(run, sizeof(run), _TRUNCATE, "Run%d", g_pt.n);
+        for (const char* sec : { "Test", (const char*)run })
+        {
+            Config b = c;
+            ReadKeys(c, b, g_pt.state, sec, sec, sec, sec, sec, true);
+        }
+    }
 
     if (c.logging < 0 || c.logging > 3) c.logging = fb.logging;
     if (c.crashInfo < 0 || c.crashInfo > 3) c.crashInfo = fb.crashInfo;
@@ -481,13 +495,6 @@ static void ReadConfig(Config& c, const Config& fb)
     if (c.maxFps > 0 && c.maxFps < 20) c.maxFps = 20;
     if (c.maxFps > 2000) c.maxFps = 2000;
     if (c.dataReadMBs && (c.dataReadMBs < 25 || c.dataReadMBs > 8000)) c.dataReadMBs = fb.dataReadMBs;
-    if (g_pt.v)   // the pool test: the pools on whatever the ini says, a full crash report, the variant's block sizes
-    {
-        c.suballocate = 1;
-        c.crashInfo = 3;
-        if (g_pt.v->smallBlocks) { c.blockMB = 16; c.hostBlockMB = 4; }
-        if (g_pt.v->maxKB) c.maxResourceKB = g_pt.v->maxKB;
-    }
 }
 
 static void LoadConfig()
@@ -2637,7 +2644,7 @@ static int AutoPoolSize()
 // Whether the cap applies to this [Engine] list: [Fix] on and no PoolSize line.
 static bool AutoPoolWanted(const decltype(g_cfg.engine)& list, int n)
 {
-    if (!g_cfg.suballocate) return false;
+    if (!g_cfg.suballocate || !g_cfg.autoPool) return false;
     for (int i = 0; i < n; ++i) if (!strcmp(list[i].cls, POOL_CLS) && !strcmp(list[i].fld, POOL_FLD)) return false;
     return n < 16;
 }
@@ -3113,17 +3120,24 @@ static DWORD WINAPI QueueStatsThread(LPVOID)
 }
 
 // ----------------------------------------------------------------------------
-// The pool test, for players whose game crashes with the pools on (integrated
-// GPUs: ROG Ally, MSI Claw). Turned on by ishimurapatch_test.txt in the game
-// folder: [Test] Name = pools, Next = 1 (the file names the test, so later
-// tests can use it too). Each launch runs the next variant of the
-// pools (POOL_VARIANTS): a GPU crash, or 20 s without one, ends it with a box
-// saying what to do next, and the result, the log and any crash report go to
-// "Ishimura Patch test" on the desktop. A launch that ends without a result
-// (the game closed early) runs its test again, once. After the last test Next
-// is 0 and the mod runs as the ini says. The debug-layer test runs only where
-// Windows' Graphics Tools are installed (D3D12's validation: it names the call
-// that's invalid and why); elsewhere it's skipped without a launch.
+// The test mode: ishimurapatch_test.txt in the game folder lists runs, one
+// per launch, so a tester's whole test is that file and the released mod:
+//   [Test]  Next = 1, Seconds = 300 (a launch without a crash ends then),
+//           optional Folder (where results go; the desktop otherwise), and any
+//           settings for every run
+//   [Run1]  Name = what it tries, then its settings: any ini key (Suballocate,
+//           RaiseCopyQueue, CrashInfo, DebugLayer, ...), Class.Field = value
+//           lines (replacing the ini's), Engine = 0 (no [Engine] lines and no
+//           texture pool cap), and the pools' insides: PoolGpu, PoolCpu,
+//           PoolKinds, PoolNoUav, PoolHeapOnly, SkipResidency, ZeroedHeaps,
+//           NoPrewarm, NoGrower (TestRun)
+// Settings go [Test] then [RunN] over the player's ini, which isn't changed.
+// A GPU crash, or Seconds without one, ends a launch with a box saying what
+// to do next, and the result, the log and any crash report go to "Ishimura
+// Patch test" on the desktop. A launch that ends without a result (the game
+// closed early) runs again, once. After the last run Next is 0, the folder is
+// zipped and the mod runs as the ini says. A run with DebugLayer = 1 is
+// skipped where Windows' Graphics Tools aren't installed.
 // ----------------------------------------------------------------------------
 static void PtCopy(const char* from, const char* name)
 {
@@ -3141,11 +3155,33 @@ static void PtCopy(const char* from, const char* name)
     if (in) fclose(in);
 }
 
+// A run's name and its keys that aren't ini settings, from the file.
+static TestRun PtRunName(int n)
+{
+    TestRun r;
+    char sec[16];
+    _snprintf_s(sec, sizeof(sec), _TRUNCATE, "Run%d", n);
+    GetPrivateProfileStringA(sec, "Name", sec, r.name, sizeof(r.name), g_pt.state);
+    auto key = [&](const char* k, int def) {
+        return GetPrivateProfileIntA(sec, k, GetPrivateProfileIntA("Test", k, def, g_pt.state), g_pt.state);
+    };
+    r.def = key("PoolGpu", 1) != 0;
+    r.host = key("PoolCpu", 1) != 0;
+    r.kinds = key("PoolKinds", 3) & 3;
+    r.noUav = key("PoolNoUav", 0) != 0;
+    r.heapOnly = key("PoolHeapOnly", 0);
+    r.skipResidency = key("SkipResidency", 0) != 0;
+    r.zeroed = key("ZeroedHeaps", 0) != 0;
+    r.noPrewarm = key("NoPrewarm", 0) != 0;
+    r.noGrower = key("NoGrower", 0) != 0;
+    return r;
+}
+
 // One test's result: a line in results.txt and the state file, the files copied, and on to the next test.
 static void PtRecord(int n, const char* result, const char* crashPath, bool copyLog = true)
 {
     char line[1200], key[8], name[64];
-    _snprintf_s(line, sizeof(line), _TRUNCATE, "Test %d of %d (%s): %s", n, POOL_TEST_COUNT, POOL_VARIANTS[n - 1].name, result);
+    _snprintf_s(line, sizeof(line), _TRUNCATE, "Test %d of %d (%s): %s", n, g_pt.count, PtRunName(n).name, result);
     char path[MAX_PATH];
     _snprintf_s(path, sizeof(path), _TRUNCATE, "%sresults.txt", g_pt.out);
     FILE* f = _fsopen(path, "a", _SH_DENYNO);
@@ -3159,7 +3195,7 @@ static void PtRecord(int n, const char* result, const char* crashPath, bool copy
         _snprintf_s(name, sizeof(name), _TRUNCATE, "test %d crash report.txt", n);
         PtCopy(crashPath, name);
     }
-    _snprintf_s(key, sizeof(key), _TRUNCATE, "%d", n < POOL_TEST_COUNT ? n + 1 : 0);
+    _snprintf_s(key, sizeof(key), _TRUNCATE, "%d", n < g_pt.count ? n + 1 : 0);
     WritePrivateProfileStringA("Test", "Next", key, g_pt.state);
     WritePrivateProfileStringA("Test", "Running", "0", g_pt.state);
     WritePrivateProfileStringA("Test", "Tries", "0", g_pt.state);
@@ -3300,27 +3336,34 @@ static DWORD WINAPI PtDebugThread(LPVOID)
 static void PtNextBox(const char* what)
 {
     char text[768];
-    if (g_pt.n == POOL_TEST_COUNT)
+    if (g_pt.n == g_pt.count)
     {
         PtDoneText(text, sizeof(text) - 40);
         strcat_s(text, sizeof(text), "\n\nPress OK to close the game.");
     }
     else
         _snprintf_s(text, sizeof(text), _TRUNCATE, "Test %d of %d is done%s.\n\nPress OK to close the game, then launch it again for test %d.",
-            g_pt.n, POOL_TEST_COUNT, what, g_pt.n + 1);
+            g_pt.n, g_pt.count, what, g_pt.n + 1);
     PtBox(text);
     Log("POOL TEST: closing the game (the tester pressed OK)");
     TerminateProcess(GetCurrentProcess(), 0);
 }
 
-// At launch (LoadConfig, before the ini is read): is a test on, and which one?
+// At launch (LoadConfig, before the ini is read): is a test on, and which run?
 static void PoolTestStart(const char* gameDir)
 {
     _snprintf_s(g_pt.state, sizeof(g_pt.state), _TRUNCATE, "%sishimurapatch_test.txt", gameDir);
-    char name[32];
-    GetPrivateProfileStringA("Test", "Name", "", name, sizeof(name), g_pt.state);
     int next = GetPrivateProfileIntA("Test", "Next", 0, g_pt.state);
-    if (_stricmp(name, "pools") != 0 || next < 1 || next > POOL_TEST_COUNT) return;
+    if (next < 1) return;
+    char sec[16], probe[8];
+    for (g_pt.count = 0;; ++g_pt.count)   // the runs: [Run1], [Run2], ... while they have keys
+    {
+        _snprintf_s(sec, sizeof(sec), _TRUNCATE, "Run%d", g_pt.count + 1);
+        if (!GetPrivateProfileSectionA(sec, probe, sizeof(probe), g_pt.state)) break;
+    }
+    if (next > g_pt.count) return;
+    g_pt.seconds = GetPrivateProfileIntA("Test", "Seconds", 300, g_pt.state);
+    if (g_pt.seconds < 10) g_pt.seconds = 10;
     char desk[MAX_PATH];   // where the folder goes: the desktop, or [Test] Folder (for trying the test out)
     GetPrivateProfileStringA("Test", "Folder", "", desk, sizeof(desk), g_pt.state);
     if (!desk[0] && FAILED(SHGetFolderPathA(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desk))) strcpy_s(desk, sizeof(desk), gameDir);
@@ -3329,15 +3372,17 @@ static void PoolTestStart(const char* gameDir)
     int running = GetPrivateProfileIntA("Test", "Running", 0, g_pt.state);
     int tries = running == next ? GetPrivateProfileIntA("Test", "Tries", 0, g_pt.state) : 0;
     bool tools = PtGraphicsTools();
-    for (;;)   // past a test that ended twice without a result, or one this PC can't run
+    for (;;)   // past a run that ended twice without a result, or one this PC can't run
     {
+        _snprintf_s(sec, sizeof(sec), _TRUNCATE, "Run%d", next);
+        bool debug = GetPrivateProfileIntA(sec, "DebugLayer", GetPrivateProfileIntA("Test", "DebugLayer", 0, g_pt.state), g_pt.state) != 0;
         if (tries >= 2)
             PtRecord(next, "no result, twice (the game closed before the test ended: closed early, or a crash the mod didn't catch)", NULL);
-        else if (POOL_VARIANTS[next - 1].debugLayer && !tools)
+        else if (debug && !tools)
             PtRecord(next, "skipped (Windows' Graphics Tools aren't installed)", NULL, false);
         else break;
         tries = 0;
-        if (++next > POOL_TEST_COUNT)
+        if (++next > g_pt.count)
         {
             HANDLE t = CreateThread(NULL, 0, PtDoneBox, NULL, 0, NULL);
             if (t) CloseHandle(t);
@@ -3351,7 +3396,8 @@ static void PoolTestStart(const char* gameDir)
     WritePrivateProfileStringA("Test", "Tries", v, g_pt.state);
     g_pt.n = next;
     g_pt.tries = tries + 1;
-    g_pt.v = &POOL_VARIANTS[next - 1];
+    g_pt.run = PtRunName(next);
+    g_pt.v = &g_pt.run;
 }
 
 // The end of this launch's test: a GPU crash (crashName set), or the timer.
@@ -3376,7 +3422,7 @@ static void PoolTestEnd(const char* crashName, HRESULT reason, const char* crash
     }
     PtRecord(g_pt.n, result, crashPath);
     // a crash: the game waits for the OK, so it can't quit under the box
-    PtNextBox(crashName ? " (the game crashed - some tests are meant to)" : " (no crash)");
+    PtNextBox(crashName ? " (the game crashed)" : " (no crash)");
 }
 
 // The game couldn't make its device with the debug layer on (it can't be
@@ -3390,11 +3436,10 @@ static void PoolTestDebugFailed(HRESULT hr)
     PtNextBox(" (it couldn't run on this PC - that's fine)");
 }
 
-// No crash in the 20 s since the device was set up (the handhelds crash about
-// 8 s after launch): this test passes.
+// No crash in [Test] Seconds since the device was set up: this test passes.
 static DWORD WINAPI PoolTestTimer(LPVOID)
 {
-    Sleep(20000);
+    Sleep(g_pt.seconds * 1000);
     PoolTestEnd(NULL, S_OK, NULL);
     return 0;
 }
@@ -3910,7 +3955,7 @@ static HRESULT WINAPI h_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL f
     if (!g_devicePatched)
     {
         EnableDred();   // before the device: DRED settings apply to devices made after them
-        if (((g_pt.v && g_pt.v->debugLayer) || g_cfg.debugLayer) && !g_ptd.on) PtEnableDebugLayer();
+        if (g_cfg.debugLayer && !g_ptd.on) PtEnableDebugLayer();
     }
     HRESULT hr = o_D3D12CreateDevice(adapter, fl, riid, pp);
     if (FAILED(hr) && pp && g_ptd.on && !g_devicePatched) PoolTestDebugFailed(hr);
@@ -4640,7 +4685,7 @@ static DWORD WINAPI InitThread(LPVOID)
             Log("loader: %s", n ? found : "none of dinput8.dll, winmm.dll, version.dll in the game folder");
     }
     if (g_pt.v)
-        Log("POOL TEST: test %d of %d - %s (try %d) | results to %s", g_pt.n, POOL_TEST_COUNT, g_pt.v->name, g_pt.tries, g_pt.out);
+        Log("POOL TEST: test %d of %d - %s (try %d) | results to %s", g_pt.n, g_pt.count, g_pt.v->name, g_pt.tries, g_pt.out);
     Log("clock: QPC frequency %lld, qpc0 %lld (stamps are ms since qpc0; PresentMon's TimeInQPC is the same clock)",
         g_qpcFreq, g_qpc0);
 
