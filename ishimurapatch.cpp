@@ -51,6 +51,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <stdint.h>
@@ -1987,14 +1988,25 @@ static HRESULT STDMETHODCALLTYPE h_Enqueue(ID3D12Device* d, D3D12_RESIDENCY_FLAG
 // 10-27). So each pooled resource's priority is remembered (its tracker) and
 // its block's heap gets the highest of its residents' (SubPrioWanted), up and
 // back down; the rest pass as asked.
-static HRESULT STDMETHODCALLTYPE h_SetResidencyPriority(ID3D12Device* d, UINT n, ID3D12Pageable* const* objs,
-                                                        const D3D12_RESIDENCY_PRIORITY* pr)
+// The game's priority calls: how many, and the time the mod's own bookkeeping adds to them (handhelds make
+// ~1,300-4,000 a second all session, Q34) - D3D12's own time in the call is left out.
+static volatile LONG g_prioCalls = 0;
+static volatile LONGLONG g_prioOwnTicks = 0;
+static thread_local LONGLONG t_srpInner = 0;
+static HRESULT SrpOrig(ID3D12Device* d, UINT n, ID3D12Pageable* const* objs, const D3D12_RESIDENCY_PRIORITY* pr)
 {
-    if (!objs || !pr || !n) return o_SetResidencyPriority(d, n, objs, pr);
+    LONGLONG t0 = Now();
+    HRESULT hr = o_SetResidencyPriority(d, n, objs, pr);
+    t_srpInner += Now() - t0;
+    return hr;
+}
+static HRESULT SrpBody(ID3D12Device* d, UINT n, ID3D12Pageable* const* objs, const D3D12_RESIDENCY_PRIORITY* pr)
+{
+    if (!objs || !pr || !n) return SrpOrig(d, n, objs, pr);
     UINT pooled = 0;
     for (UINT i = 0; i < n; ++i) if (PtPooled(objs[i])) ++pooled;
     InterlockedAdd(&g_sub.prioOthers, (LONG)(n - pooled));
-    if (!pooled) return o_SetResidencyPriority(d, n, objs, pr);
+    if (!pooled) return SrpOrig(d, n, objs, pr);
     ID3D12Pageable** keep = (ID3D12Pageable**)malloc(n * sizeof(*keep));
     D3D12_RESIDENCY_PRIORITY* keepPr = (D3D12_RESIDENCY_PRIORITY*)malloc(n * sizeof(*keepPr));
     ID3D12Pageable** heaps = (ID3D12Pageable**)malloc(n * sizeof(*heaps));
@@ -2033,13 +2045,23 @@ static HRESULT STDMETHODCALLTYPE h_SetResidencyPriority(ID3D12Device* d, UINT n,
         ReleaseSRWLockExclusive(&g_sub.lock);
         u->Release();
     }
-    HRESULT hr = k ? o_SetResidencyPriority(d, k, keep, keepPr) : S_OK;
-    if (h) o_SetResidencyPriority(d, h, heaps, heapPr);
+    HRESULT hr = k ? SrpOrig(d, k, keep, keepPr) : S_OK;
+    if (h) SrpOrig(d, h, heaps, heapPr);
     for (UINT i = 0; i < h; ++i) heaps[i]->Release();
     InterlockedAdd(&g_sub.prioChanged, (LONG)h);
     if (InterlockedAdd(&g_sub.priorityMoved, (LONG)pooled) == (LONG)pooled)
         Log2("SUB: the game set residency priorities on pooled resources - their blocks follow them (%u now, %u blocks changed)", pooled, h);
     free(keep); free(keepPr); free(heaps); free(heapPr);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE h_SetResidencyPriority(ID3D12Device* d, UINT n, ID3D12Pageable* const* objs,
+                                                        const D3D12_RESIDENCY_PRIORITY* pr)
+{
+    LONGLONG t0 = Now();
+    t_srpInner = 0;
+    HRESULT hr = SrpBody(d, n, objs, pr);
+    InterlockedIncrement(&g_prioCalls);
+    InterlockedAdd64(&g_prioOwnTicks, Now() - t0 - t_srpInner);
     return hr;
 }
 
@@ -2248,7 +2270,7 @@ static void OnFrame()
                 g_sub.budgetHeld, g_sub.givenBack);
             LONG asked = 0;
             for (int i = 0; i < 5; ++i) asked += g_sub.prioAsked[i];
-            if (asked || g_sub.prioOthers || g_sub.prioChanged)
+            if (asked || g_sub.prioOthers || g_sub.prioChanged || g_prioCalls)
             {
                 double mb[5] = {};   // the blocks' memory by the priority their heap has now
                 AcquireSRWLockShared(&g_sub.lock);
@@ -2257,10 +2279,13 @@ static void OnFrame()
                         mb[SubPrioLevel(p.blocks[i]->applied ? p.blocks[i]->applied : (UINT)D3D12_RESIDENCY_PRIORITY_NORMAL)] +=
                             p.blocks[i]->pages * (double)SUB_PAGE / 1048576.0;
                 ReleaseSRWLockShared(&g_sub.lock);
+                long calls = (long)InterlockedExchange(&g_prioCalls, 0);
                 Log2("PRIORITY 30 s: the game set %ld on pooled resources (minimum %ld, low %ld, normal %ld, high %ld, maximum %ld), "
-                     "%ld on others | blocks changed %ld times | blocks now: minimum %.0f MB, low %.0f, normal %.0f, high %.0f, maximum %.0f",
+                     "%ld on others | blocks changed %ld times | blocks now: minimum %.0f MB, low %.0f, normal %.0f, high %.0f, maximum %.0f"
+                     " | %ld call%s, %.2f ms of the mod's own bookkeeping in them",
                      asked, g_sub.prioAsked[0], g_sub.prioAsked[1], g_sub.prioAsked[2], g_sub.prioAsked[3], g_sub.prioAsked[4],
-                     g_sub.prioOthers, g_sub.prioChanged, mb[0], mb[1], mb[2], mb[3], mb[4]);
+                     g_sub.prioOthers, g_sub.prioChanged, mb[0], mb[1], mb[2], mb[3], mb[4],
+                     calls, calls == 1 ? "" : "s", Ms(InterlockedExchange64(&g_prioOwnTicks, 0)));
                 for (int i = 0; i < 5; ++i) InterlockedExchange(&g_sub.prioAsked[i], 0);
                 InterlockedExchange(&g_sub.prioOthers, 0);
                 InterlockedExchange(&g_sub.prioChanged, 0);
@@ -2342,8 +2367,14 @@ static void NoteDisplay(IDXGISwapChain* sc)
     Log("display: %ux%u, %s", w, h, full ? "exclusive fullscreen" : "windowed or borderless");
 }
 
+// The Present watchdog (QueueStatsThread): frames reach the mod through these two hooks; some logs stop counting
+// them while the game keeps drawing (Q5/Q6). Counted here, with who called Present last.
+static volatile LONG g_presentCalls = 0, g_submitsAll = 0;
+static void* volatile g_lastPresentCaller = NULL;
 static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
+    InterlockedIncrement(&g_presentCalls);
+    g_lastPresentCaller = _ReturnAddress();
     if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { OnFrame(); NoteDisplay(sc); }
     HRESULT hr = o_Present(sc, sync, flags);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
@@ -2353,6 +2384,8 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT f
 }
 static HRESULT STDMETHODCALLTYPE h_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp)
 {
+    InterlockedIncrement(&g_presentCalls);
+    g_lastPresentCaller = _ReturnAddress();
     if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { OnFrame(); NoteDisplay(sc); }
     HRESULT hr = o_Present1(sc, sync, flags, pp);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
@@ -3042,8 +3075,12 @@ static DWORD WINAPI EarlyEngineThread(LPVOID)
         Sleep(searching ? 5 : 1);
     }
     for (int i = 0; i < n; ++i)
+    {
         Log("EARLY: %s.%s %s, %d write%s in the first minute", refs[i].cls, refs[i].fld,
             found[i] ? "kept" : "never found", rewrites[i], rewrites[i] == 1 ? "" : "s");
+        if (refs[i].cap && !found[i] && !rewrites[i])
+            Log("TEXTURE POOL: NOT applied - the game's %s.%s was never found, so the cap above didn't take effect", refs[i].cls, refs[i].fld);
+    }
     return 0;
 }
 
@@ -3173,6 +3210,7 @@ static FenceOwner* FenceSlot(void* fence, bool add)
 static void STDMETHODCALLTYPE h_ExecuteCommandLists(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists)
 {
     int i = QueueIndex(q);
+    InterlockedIncrement(&g_submitsAll);
     if (i >= 0) { InterlockedIncrement(&g_queues[i].submits); InterlockedAdd(&g_queues[i].lists, (LONG)n); }
     o_ExecuteCommandLists(q, n, lists);
 }
@@ -3292,9 +3330,33 @@ static HRESULT STDMETHODCALLTYPE h_CreateCommandQueue1(ID3D12Device* dev, const 
 // and GPU-side waits (and whose fence they waited for).
 static DWORD WINAPI QueueStatsThread(LPVOID)
 {
+    LONG seenPresents = 0, seenSubmits = 0;
+    int quiet = 0;          // half-seconds with work submitted but no Present through the hooks
+    bool warned = false;
     for (;;)
     {
         Sleep(500);
+        {   // the Present watchdog: the game keeps submitting work but no frame reaches the hooks
+            LONG pc = g_presentCalls, sc = g_submitsAll;
+            if (pc != seenPresents)
+            {
+                if (warned)
+                    Log("FRAMES: Present is reaching the mod again (after %.0f s without) - frame lines resume", quiet / 2.0);
+                warned = false; quiet = 0;
+            }
+            else if (pc > 0 && sc != seenSubmits && ++quiet == 20 && !warned)   // armed by the first frame: startup work comes before it
+            {
+                char mod[MAX_PATH] = "none"; UINT_PTR base = 0;
+                void* last = g_lastPresentCaller;
+                if (last) ModuleOf(last, mod, sizeof(mod), &base);
+                const char* m = strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod;
+                Log("FRAMES: no Present through the mod's hooks for 10 s while the game keeps submitting work (%ld Presents "
+                    "seen in all) - no frame lines from here; the last Present came from %s+0x%llX", pc, m,
+                    (unsigned long long)(last ? (UINT_PTR)last - base : 0));
+                warned = true;
+            }
+            seenPresents = pc; seenSubmits = sc;
+        }
         LONG n = g_nQueues; if (n > MAX_QUEUES) n = MAX_QUEUES;
         if (!n || g_cfg.logging < 2) continue;
         char line[1024]; int p = 0; line[0] = 0;
@@ -4852,6 +4914,27 @@ static bool HookExport(const char* dll, const char* fn, void* detour, void** ori
     return s == MH_OK;
 }
 
+// The d3d12.dll the game will load: a replacement (a DXVK/vkd3d guide's, a wrapper's) makes the device hook late (I16).
+static void LogD3D12File()
+{
+    HMODULE m = GetModuleHandleA("d3d12.dll");
+    char path[MAX_PATH] = "", sys[MAX_PATH] = "", ver[48] = "no version";
+    if (!m || !GetModuleFileNameA(m, path, MAX_PATH)) return;
+    DWORD h = 0, size = GetFileVersionInfoSizeA(path, &h);
+    if (size)
+    {
+        void* buf = malloc(size);
+        VS_FIXEDFILEINFO* fi = NULL; UINT len = 0;
+        if (buf && GetFileVersionInfoA(path, 0, size, buf) && VerQueryValueA(buf, "\\", (void**)&fi, &len) && fi)
+            _snprintf_s(ver, sizeof(ver), _TRUNCATE, "%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
+                        HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+        free(buf);
+    }
+    UINT n = GetSystemDirectoryA(sys, MAX_PATH);
+    bool windows = n && _strnicmp(path, sys, n) == 0;
+    Log("d3d12.dll: %s (%s)%s", path, ver, windows ? "" : " - NOT Windows' own: the device hook may come late (I16)");
+}
+
 static DWORD WINAPI InitThread(LPVOID)
 {
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpcFreq = f.QuadPart;
@@ -4938,6 +5021,19 @@ static DWORD WINAPI InitThread(LPVOID)
     }
     if (g_pt.v)
         Log("POOL TEST: test %d of %d - %s (try %d) | results to %s", g_pt.n, g_pt.count, g_pt.v->name, g_pt.tries, g_pt.out);
+    {   // OptiScaler's frame generation needs NVIDIA Reflex, which Reflex = 0 keeps out (trexy, I15; Q37)
+        char opti[MAX_PATH];
+        DWORD len = GetModuleFileNameA(NULL, opti, MAX_PATH);
+        char* slash = len ? strrchr(opti, '\\') : NULL;
+        if (slash)
+        {
+            strcpy_s(slash + 1, MAX_PATH - (slash + 1 - opti), "OptiScaler.ini");
+            if (GetFileAttributesA(opti) != INVALID_FILE_ATTRIBUTES)
+                Log(g_cfg.reflex ? "OptiScaler found (OptiScaler.ini in the game folder), Reflex = 1"
+                                 : "OptiScaler found (OptiScaler.ini in the game folder) with Reflex = 0: if you use its frame "
+                                   "generation, set Reflex = 1 in ishimurapatch.ini - frame gen needs it");
+        }
+    }
     Log("clock: QPC frequency %lld, qpc0 %lld (stamps are ms since qpc0; PresentMon's TimeInQPC is the same clock)",
         g_qpcFreq, g_qpc0);
 
@@ -4957,6 +5053,7 @@ static DWORD WINAPI InitThread(LPVOID)
             Log("note: D3D12Core.dll already loaded at init - the device may predate the hook (fallback armed)");
         HookExport("d3d12.dll", "D3D12CreateDevice", (void*)h_D3D12CreateDevice,
                    (void**)&o_D3D12CreateDevice, "D3D12CreateDevice");
+        LogD3D12File();
         HookExport("ntdll.dll", "NtReadFile", (void*)h_NtReadFile, (void**)&o_NtReadFile,
                    "file reads (NtReadFile, for [Advanced] DataReadMBs)");
         if (!g_cfg.reflex)
