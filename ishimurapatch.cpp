@@ -102,6 +102,7 @@ struct Files
     char    iniPath[MAX_PATH] = {};
     char    logPath[MAX_PATH] = {};
     char    marksPath[MAX_PATH] = {};
+    char    memPath[MAX_PATH] = {};   // ishimurapatch_memory.txt: the texture pool's remembered low
     SYSTEMTIME started = {};   // when the mod loaded, for the marks file's session header
     bool    iniCreated = false;
 };
@@ -507,6 +508,7 @@ static void LoadConfig()
     _snprintf_s(g_files.iniPath, sizeof(g_files.iniPath), _TRUNCATE, "%sishimurapatch.ini", dir);
     _snprintf_s(g_files.logPath, sizeof(g_files.logPath), _TRUNCATE, "%sishimurapatch.log", dir);
     _snprintf_s(g_files.marksPath, sizeof(g_files.marksPath), _TRUNCATE, "%sishimurapatch_marks.txt", dir);
+    _snprintf_s(g_files.memPath, sizeof(g_files.memPath), _TRUNCATE, "%sishimurapatch_memory.txt", dir);
     GetLocalTime(&g_files.started);
     PoolTestStart(dir);
 
@@ -1032,6 +1034,7 @@ typedef HRESULT (WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 static LUID g_adapterLuid;
 static volatile LONG g_adapterKnown = 0;   // 1 once PatchDevice has the LUID
 static IDXGIAdapter3* volatile g_adapter = NULL;
+static char g_cardName[192];               // "name, N MB": the texture pool's memory is per card
 
 // On the grow thread only.
 static void OpenAdapter()
@@ -1059,6 +1062,7 @@ static void OpenAdapter()
                     _snprintf_s(drv + n, sizeof(drv) - n, _TRUNCATE, " (NVIDIA %u.%02u)", (p3 % 10) * 100 + p4 / 100, p4 % 100);
             }
             Log("graphics memory: %ls, %llu MB on the card | %s", d.Description, (unsigned long long)(d.DedicatedVideoMemory >> 20), drv);
+            _snprintf_s(g_cardName, sizeof(g_cardName), _TRUNCATE, "%ls, %llu MB", d.Description, (unsigned long long)(d.DedicatedVideoMemory >> 20));
             g_adapter = a;
         }
         fac->Release();
@@ -1723,6 +1727,8 @@ static bool SubTry(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_
 // to the top residency priority, so when the game runs over, Windows moves the
 // game's memory out rather than the filler - as on a small card. Kept until
 // the game closes.
+static volatile LONG g_fakeDone = 0;   // FillVram has run (the texture pool waits for it)
+static UINT64 g_fakeFill = 0;          // its bytes: the game's budget is the card's less these
 static void FillVram(ID3D12Device* dev)
 {
     if (g_cfg.fakeVramMB <= 0) return;
@@ -1732,6 +1738,7 @@ static void FillVram(ID3D12Device* dev)
     if (!MemoryInfo(true, m) || m.Budget <= m.CurrentUsage + leave)
     {
         Log("FAKE VRAM: not filled (no budget numbers, or less than %d MB free already)", g_cfg.fakeVramMB);
+        InterlockedExchange(&g_fakeDone, 1);
         return;
     }
     int want = (int)((m.Budget - m.CurrentUsage - leave) / step), made = 0;
@@ -1758,6 +1765,8 @@ static void FillVram(ID3D12Device* dev)
         d1->Release();
     }
     delete[] heaps;
+    g_fakeFill = (UINT64)made * step;
+    InterlockedExchange(&g_fakeDone, 1);
     char vram[160];
     VramText(vram, sizeof(vram));
     Log("FAKE VRAM: filled %d x 256 MB (%d MB)%s - about %d MB left for the game | %s", made, made * 256,
@@ -2608,13 +2617,44 @@ static bool SameSetting(const SettingRef& r, const char* cls, const char* fld)
 // the game drops to a slideshow; with ~6 GB left, 1800000 cured it (10/27,
 // bench/lowmem-tuning.md R4: fewer hitches than the base game in the same
 // squeeze). So with [Fix] on and no PoolSize line in [Engine], the pool is
-// capped by the card's budget (FakeVramMB when testing): 300 per MB up to
-// 6 GB (R4's ratio), then rising to 3000000 at 8 GB, where the game's own
-// value passed (S8a; 2100000 at 6 GB played no better than 1800000, blind
-// A/B 10/28). Only ever lowered, so cards over ~8 GB keep the game's value.
+// capped by the game's budget: 300 per MB up to 6 GB (R4's ratio), then
+// rising to 3000000 at 8 GB, where the game's own value passed (S8a; 2100000
+// at 6 GB played no better than 1800000, blind A/B 10/28). Only ever lowered,
+// so cards over ~8 GB keep the game's value.
+// The budget moves: other programs (OBS, a browser) take memory while the game
+// runs - Nahte's 10 GB 3080 went from 9283 MB at launch to about 7000 and hung
+// over it (0.3.11). So the budget is watched every second and the cap follows
+// it down (the game honours a new PoolSize the next time it streams, 10/28),
+// never up within a session. And the lowest budget is remembered per card in
+// ishimurapatch_memory.txt, so the next launch starts with the pool that fits:
+//   [Memory] Card, LowMB (0 = none yet), Hold (sessions left before it may relax)
+//   [Last session] LowMB, Minutes, CrashedOver
+// Only while the game is the active window, from 30 s in (the launch reading
+// is high), and only falls of 512 MB or more (smaller ones are noise).
+// A low counts once the budget has stayed at or under it for 30 s (a moment's
+// dip doesn't hold the next launches back); a crash over the budget counts the
+// lowest second and holds that low for two sessions. A session of 10+ minutes
+// that stayed above LowMB moves it halfway up to its low, at the next launch.
 static const char  POOL_CLS[] = "TextureStreamingSettings", POOL_FLD[] = "PoolSize";
 static const int   POOL_LOW_MB = 6000, POOL_LOW = 1800000, POOL_HIGH_MB = 8000, POOL_HIGH = 3000000;
+static const int   POOL_DIP_MB = 512;       // a fall smaller than this is noise: it neither lowers the cap nor is remembered
+static const int   POOL_START_S = 30;       // seconds in the game before the budget is read as settled
+static const int   POOL_HOLD_S = 30;        // a low is remembered once the budget has stayed there this long
+static const int   POOL_RELAX_MIN = 10;     // minutes a session needs before its low may relax the remembered one
+static const int   POOL_SETTLE_S = 5;       // after the game is the active window again, seconds before the budget counts
 static volatile LONG g_autoPool = 0;
+
+static struct
+{
+    LazyCs cs;
+    int lowMB, hold;               // remembered (the file's [Memory])
+    int basisMB;                   // the budget the cap is set from
+    int sessLow, sessLowNow;       // this session: the low held for 30 s, the lowest second
+    int ring[POOL_HOLD_S], seen;   // the last 30 s of budget
+    int activeFor;                 // seconds the game has been the active window (-1: not active)
+    int settleFor, refMB;          // active seconds counted toward the settled budget; that budget (0 until then)
+    LONGLONG t0;
+} g_pm;
 
 static int PoolCap(int mb)
 {
@@ -2622,23 +2662,192 @@ static int PoolCap(int mb)
     return POOL_LOW + (int)((long long)(mb - POOL_LOW_MB) * (POOL_HIGH - POOL_LOW) / (POOL_HIGH_MB - POOL_LOW_MB));
 }
 
-// The cap, or 0 until the card's numbers are in (the adapter opens about a
-// second after the game makes its device).
+// The game's budget in MB (the card's less FakeVramMB's filler), or 0 until
+// the numbers are in (the adapter opens about a second after the game makes
+// its device; with FakeVramMB, once the filler is made).
+static int BudgetMB()
+{
+    DXGI_QUERY_VIDEO_MEMORY_INFO m = {};
+    if (!g_adapter || (g_cfg.fakeVramMB > 0 && !g_fakeDone) || !MemoryInfo(true, m) || m.Budget <= g_fakeFill) return 0;
+    return (int)((m.Budget - g_fakeFill) >> 20);
+}
+
+// The card as the file names it; a FakeVramMB test is a card of its own.
+static void PoolCard(char* out, size_t n)
+{
+    if (g_cfg.fakeVramMB > 0) _snprintf_s(out, n, _TRUNCATE, "%s (FakeVramMB %d)", g_cardName, g_cfg.fakeVramMB);
+    else strncpy_s(out, n, g_cardName, _TRUNCATE);
+}
+
+static void PoolSave(bool crashedOver)
+{
+    const char* p = g_files.memPath;
+    if (!p[0]) return;
+    char card[224], v[16];
+    PoolCard(card, sizeof(card));
+    int minutes = g_pm.t0 ? (int)((Now() - g_pm.t0) / (g_qpcFreq * 60)) : 0;
+    WritePrivateProfileStringA("Memory", "Card", card, p);
+    _snprintf_s(v, sizeof(v), _TRUNCATE, "%d", g_pm.lowMB);   WritePrivateProfileStringA("Memory", "LowMB", v, p);
+    _snprintf_s(v, sizeof(v), _TRUNCATE, "%d", g_pm.hold);    WritePrivateProfileStringA("Memory", "Hold", v, p);
+    _snprintf_s(v, sizeof(v), _TRUNCATE, "%d", g_pm.sessLow); WritePrivateProfileStringA("Last session", "LowMB", v, p);
+    _snprintf_s(v, sizeof(v), _TRUNCATE, "%d", minutes);      WritePrivateProfileStringA("Last session", "Minutes", v, p);
+    WritePrivateProfileStringA("Last session", "CrashedOver", crashedOver ? "1" : "0", p);
+}
+
+// At launch: the file's low for this card, after weighing the last session.
+static void PoolRecall()
+{
+    const char* p = g_files.memPath;
+    char card[224], had[224] = "";
+    PoolCard(card, sizeof(card));
+    if (p[0]) GetPrivateProfileStringA("Memory", "Card", "", had, sizeof(had), p);
+    if (strcmp(had, card))
+    {
+        if (had[0]) Log("TEXTURE POOL: a different card than last time (%s) - nothing remembered", had);
+        g_pm.lowMB = g_pm.hold = 0;
+    }
+    else
+    {
+        g_pm.lowMB = GetPrivateProfileIntA("Memory", "LowMB", 0, p);
+        g_pm.hold = GetPrivateProfileIntA("Memory", "Hold", 0, p);
+        int last = GetPrivateProfileIntA("Last session", "LowMB", 0, p);
+        int minutes = GetPrivateProfileIntA("Last session", "Minutes", 0, p);
+        bool crashed = GetPrivateProfileIntA("Last session", "CrashedOver", 0, p) != 0;
+        if (g_pm.lowMB > 0 && last > g_pm.lowMB && minutes >= POOL_RELAX_MIN && !crashed)
+        {
+            if (g_pm.hold > 0)
+            {
+                --g_pm.hold;
+                Log("TEXTURE POOL: last session (%d min) stayed above %d MB, but a crash over the budget holds it (%d more)", minutes, g_pm.lowMB, g_pm.hold);
+            }
+            else
+            {
+                int was = g_pm.lowMB;
+                g_pm.lowMB += (last - was) / 2;
+                Log("TEXTURE POOL: last session (%d min) stayed above %d MB (low %d) - remembered low relaxed to %d MB", minutes, was, last, g_pm.lowMB);
+            }
+        }
+    }
+    g_pm.t0 = Now();
+    PoolSave(false);
+}
+
+// The cap, or 0 until the card's numbers are in. The first call sets it from
+// the budget or the remembered low, whichever is lower.
 static int AutoPoolSize()
 {
     if (g_autoPool) return g_autoPool;
-    int mb = g_cfg.fakeVramMB;
-    DXGI_QUERY_VIDEO_MEMORY_INFO m = {};
-    if (mb <= 0)
-    {
-        if (!g_adapter || !MemoryInfo(true, m)) return 0;
-        mb = (int)(m.Budget >> 20);
-    }
+    int mb = BudgetMB();
     if (mb <= 0) return 0;
-    if (!InterlockedCompareExchange(&g_autoPool, PoolCap(mb), 0))
-        Log("TEXTURE POOL: %d MB of card memory%s - the game's %s.%s capped at %d", mb,
-            g_cfg.fakeVramMB > 0 ? " (FakeVramMB)" : " (budget)", POOL_CLS, POOL_FLD, PoolCap(mb));
+    EnsureCs(g_pm.cs);
+    EnterCriticalSection(&g_pm.cs.cs);
+    if (!g_autoPool)
+    {
+        PoolRecall();
+        g_pm.basisMB = g_pm.lowMB > 0 && g_pm.lowMB < mb ? g_pm.lowMB : mb;
+        g_pm.sessLowNow = mb;
+        char low[32] = "none";
+        if (g_pm.lowMB > 0) _snprintf_s(low, sizeof(low), _TRUNCATE, "%d MB", g_pm.lowMB);
+        Log("TEXTURE POOL: %d MB budget%s, remembered low %s - the game's %s.%s capped at %d", mb,
+            g_cfg.fakeVramMB > 0 ? " (FakeVramMB)" : "", low, POOL_CLS, POOL_FLD, PoolCap(g_pm.basisMB));
+        InterlockedExchange(&g_autoPool, PoolCap(g_pm.basisMB));
+    }
+    LeaveCriticalSection(&g_pm.cs.cs);
     return g_autoPool;
+}
+
+// Every second while the cap applies: true when the budget fell far enough to
+// lower it (EngineThread then writes the new value). Also keeps the remembered
+// low and the session in the file (a new low at once, else once a minute).
+static bool PoolWatch(int tick)
+{
+    int mb = BudgetMB();
+    if (mb <= 0 || !g_autoPool) return false;
+    EnterCriticalSection(&g_pm.cs.cs);
+    bool lowered = false, save = tick % 60 == 0;
+    if (mb < g_pm.sessLowNow) g_pm.sessLowNow = mb;
+    // Only while the game is the active window, and a few seconds after it becomes so: alt-tabbed, other
+    // programs draw and the game's budget shrinks for a moment (the user's 4090, 11-02: 8266 -> 7377 MB).
+    // Something that keeps eating memory (OBS, a browser) is still there once the game is back.
+    DWORD pid = 0;
+    HWND fg = GetForegroundWindow();
+    if (fg) GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId())
+    {
+        if (g_pm.activeFor >= 0) Log("TEXTURE POOL: the game isn't the active window - budget changes ignored until it's back");
+        g_pm.activeFor = -1;
+        g_pm.seen = 0;   // the 30 s hold starts over once it's back
+        if (save) PoolSave(false);
+        LeaveCriticalSection(&g_pm.cs.cs);
+        return false;
+    }
+    if (g_pm.activeFor < 0) Log("TEXTURE POOL: the game is the active window again - budget counts in %d s", POOL_SETTLE_S);
+    if (g_pm.activeFor < POOL_SETTLE_S)
+    {
+        if (g_pm.activeFor < 0) g_pm.activeFor = 0;
+        ++g_pm.activeFor;
+        if (save) PoolSave(false);
+        LeaveCriticalSection(&g_pm.cs.cs);
+        return false;
+    }
+    // The budget at launch reads high: Windows takes ~500 MB more once the game's full-size window is up (the
+    // user's 4090, 11-02: 8266 -> ~7840 MB in every session, before any play). So falls count from the budget
+    // after POOL_START_S s in the game, and only POOL_DIP_MB or more (play itself drifts ~300 MB).
+    if (!g_pm.refMB)
+    {
+        if (++g_pm.settleFor < POOL_START_S)
+        {
+            if (save) PoolSave(false);
+            LeaveCriticalSection(&g_pm.cs.cs);
+            return false;
+        }
+        g_pm.refMB = mb;
+        if (mb < g_pm.basisMB) g_pm.basisMB = mb;   // the cap stays where it is; falls count from here
+        g_pm.seen = 0;
+        Log("TEXTURE POOL: budget settled at %d MB after %d s in the game - a fall of %d MB or more lowers the cap",
+            mb, POOL_START_S, POOL_DIP_MB);
+    }
+    if (mb <= g_pm.basisMB - POOL_DIP_MB && PoolCap(mb) < g_autoPool)
+    {
+        Log("TEXTURE POOL: budget fell to %d MB - cap %ld -> %d", mb, g_autoPool, PoolCap(mb));
+        g_pm.basisMB = mb;
+        InterlockedExchange(&g_autoPool, PoolCap(mb));
+        lowered = true;
+    }
+    g_pm.ring[g_pm.seen++ % POOL_HOLD_S] = mb;
+    if (g_pm.seen >= POOL_HOLD_S)
+    {
+        int held = 0;
+        for (int i = 0; i < POOL_HOLD_S; ++i) if (g_pm.ring[i] > held) held = g_pm.ring[i];
+        if (!g_pm.sessLow || held < g_pm.sessLow)
+        {
+            g_pm.sessLow = held;
+            int ref = g_pm.lowMB > 0 && g_pm.lowMB < g_pm.refMB ? g_pm.lowMB : g_pm.refMB;
+            if (held <= ref - POOL_DIP_MB)
+            {
+                Log("TEXTURE POOL: budget at or under %d MB for %d s - remembered for the next launches", held, POOL_HOLD_S);
+                g_pm.lowMB = held;
+                save = true;
+            }
+        }
+    }
+    if (save) PoolSave(false);
+    LeaveCriticalSection(&g_pm.cs.cs);
+    return lowered;
+}
+
+// The crash file: a crash over the budget remembers the session's lowest
+// second and holds it for two sessions.
+static void PoolCrashed()
+{
+    DXGI_QUERY_VIDEO_MEMORY_INFO m = {};
+    if (!g_autoPool || !MemoryInfo(true, m) || m.CurrentUsage <= m.Budget) return;
+    EnterCriticalSection(&g_pm.cs.cs);
+    if (g_pm.sessLowNow > 0 && (!g_pm.lowMB || g_pm.sessLowNow < g_pm.lowMB)) g_pm.lowMB = g_pm.sessLowNow;
+    g_pm.hold = 2;
+    PoolSave(true);
+    LeaveCriticalSection(&g_pm.cs.cs);
+    Log("TEXTURE POOL: crashed over the budget - %d MB remembered, held for two sessions", g_pm.lowMB);
 }
 
 // Whether the cap applies to this [Engine] list: [Fix] on and no PoolSize line.
@@ -2722,6 +2931,7 @@ static DWORD WINAPI EngineThread(LPVOID)
             n = nn;
         }
         if (poolPending && AutoPoolSize()) InterlockedExchange(&g_engineDirty, 1);   // added next tick
+        if (!poolPending && g_autoPool && PoolWatch(tick)) InterlockedExchange(&g_engineDirty, 1);   // lowered: written next tick
         for (int i = 0; i < n; ++i)
         {
             EngineSlot& s = slots[i];
@@ -2795,11 +3005,12 @@ static DWORD WINAPI EarlyEngineThread(LPVOID)
         for (int i = 0; i < n; ++i)
         {
             if (failed[i]) continue;
-            if (refs[i].cap && !refs[i].val[0])
+            if (refs[i].cap && (!refs[i].val[0] || atoi(refs[i].val) > g_autoPool))
             {
                 int cap = AutoPoolSize();
                 if (!cap) continue;
                 _snprintf_s(refs[i].val, sizeof(refs[i].val), _TRUNCATE, "%d", cap);
+                if (found[i]) EncodeSetting(refs[i]);   // lowered since: the new value from now on
             }
             if (!found[i])
             {
@@ -3593,6 +3804,7 @@ static void WriteCrashFile(HRESULT reason, const char* seenBy)
     char sum[256] = "", vram[160] = "";
     if (g_sub.tierOk) SubSummary(sum, sizeof(sum));
     VramText(vram, sizeof(vram));
+    PoolCrashed();
     fprintf(f, "THE MOD\nMemory fix (Suballocate): %s | %s\n%ld live, %ld made, %ld fell back, %ld block failures, growth held at the budget %ld times, %ld empty blocks given back, %ld residency priorities moved to blocks\n%s\n",
             g_sub.on ? "on" : "off", sum[0] ? sum : "no pools", g_sub.live, g_sub.made, g_sub.fellBack, g_sub.heapFails,
             g_sub.budgetHeld, g_sub.givenBack, g_sub.priorityMoved, vram);
