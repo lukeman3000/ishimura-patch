@@ -150,6 +150,8 @@ struct TestRun
     bool zeroed = false;            // ZeroedHeaps: heaps made without CREATE_NOT_ZEROED
     bool noPrewarm = false;         // NoPrewarm: no blocks made when the device appears: only once the game asks
     bool noGrower = false;          // NoGrower: no blocks made ahead of need: only when a pool runs dry
+    int  seconds = 0;               // Seconds: this launch's length (0: [Test] Seconds)
+    int  squeezeMB = 0, squeezeAt = 0;   // SqueezeMB, SqueezeAt: take this much graphics memory this many seconds in
 };
 struct PoolTest
 {
@@ -1813,7 +1815,7 @@ static void SubPrewarm(ID3D12Device* dev)
         g_sub.on ? "ON" : "off (ToggleKey switches it)", ms, sum,
         (int)(g_sub.pools[POOL_DEFAULT].maxResource / 1024), (int)(g_sub.pools[POOL_UPLOAD].maxResource / 1024),
         g_cfg.maxPoolMB, g_cfg.maxHostPoolMB);
-    if (g_pt.v && (t = CreateThread(NULL, 0, PoolTestTimer, NULL, 0, NULL))) CloseHandle(t);
+    if (g_pt.v) { dev->AddRef(); if ((t = CreateThread(NULL, 0, PoolTestTimer, dev, 0, NULL))) CloseHandle(t); else dev->Release(); }
 }
 
 static HRESULT STDMETHODCALLTYPE h_CCR(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
@@ -3341,7 +3343,10 @@ static DWORD WINAPI QueueStatsThread(LPVOID)
 //           lines (replacing the ini's), Engine = 0 (no [Engine] lines and no
 //           texture pool cap), and the pools' insides: PoolGpu, PoolCpu,
 //           PoolKinds, PoolNoUav, PoolHeapOnly, SkipResidency, ZeroedHeaps,
-//           NoPrewarm, NoGrower (TestRun)
+//           NoPrewarm, NoGrower (TestRun); Seconds (this launch's length);
+//           SqueezeMB + SqueezeAt: take that much graphics memory that many
+//           seconds in, as another program (OBS, a browser) would - the game's
+//           budget falls by it (the texture pool test)
 // Settings go [Test] then [RunN] over the player's ini, which isn't changed.
 // A GPU crash, or Seconds without one, ends a launch with a box saying what
 // to do next, and the result, the log and any crash report go to "Ishimura
@@ -3385,6 +3390,9 @@ static TestRun PtRunName(int n)
     r.zeroed = key("ZeroedHeaps", 0) != 0;
     r.noPrewarm = key("NoPrewarm", 0) != 0;
     r.noGrower = key("NoGrower", 0) != 0;
+    r.seconds = GetPrivateProfileIntA(sec, "Seconds", 0, g_pt.state);
+    r.squeezeMB = key("SqueezeMB", 0);
+    r.squeezeAt = key("SqueezeAt", 120);
     return r;
 }
 
@@ -3622,8 +3630,8 @@ static void PoolTestEnd(const char* crashName, HRESULT reason, const char* crash
     else
         _snprintf_s(result, sizeof(result), _TRUNCATE, "no crash in %.0f s", upS);
     _snprintf_s(result + strlen(result), sizeof(result) - strlen(result), _TRUNCATE,
-        " | %ld resources pooled, %ld fell back | %ld residency calls on pooled resources",
-        g_sub.made, g_sub.fellBack, g_pt.residencyPooled);
+        " | %ld resources pooled, %ld fell back | %ld residency calls on pooled resources | texture pool cap %ld, remembered low %d MB",
+        g_sub.made, g_sub.fellBack, g_pt.residencyPooled, g_autoPool, g_pm.lowMB);
     if (g_ptd.on)
     {
         PtDrain();
@@ -3647,10 +3655,55 @@ static void PoolTestDebugFailed(HRESULT hr)
     PtNextBox(" (it couldn't run on this PC - that's fine)");
 }
 
-// No crash in [Test] Seconds since the device was set up: this test passes.
-static DWORD WINAPI PoolTestTimer(LPVOID)
+// SqueezeMB: graphics memory taken mid-session, as another program would. The
+// heaps are the game's own, so like FakeVramMB's filler they come off the
+// budget the mod reads (g_fakeFill); kept until the game closes.
+static void PtSqueeze(ID3D12Device* dev, int mb)
 {
-    Sleep(g_pt.seconds * 1000);
+    UINT64 step = 256ull << 20;
+    int want = (mb + 255) / 256, made = 0;
+    ID3D12Pageable** heaps = new ID3D12Pageable*[want];
+    D3D12_HEAP_DESC hd = {};
+    hd.SizeInBytes = step;
+    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hd.Flags = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+    for (; made < want; ++made)
+    {
+        ID3D12Heap* h = NULL;
+        if (FAILED(o_CH ? o_CH(dev, &hd, IID_PPV_ARGS(&h)) : dev->CreateHeap(&hd, IID_PPV_ARGS(&h))) || !h) break;
+        h->SetName(L"Ishimura Patch test squeeze");
+        heaps[made] = h;
+    }
+    ID3D12Device1* d1 = NULL;
+    if (made && SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d1))))
+    {
+        D3D12_RESIDENCY_PRIORITY* pr = new D3D12_RESIDENCY_PRIORITY[made];
+        for (int i = 0; i < made; ++i) pr[i] = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
+        d1->SetResidencyPriority(made, heaps, pr);
+        delete[] pr;
+        d1->Release();
+    }
+    delete[] heaps;
+    g_fakeFill += (UINT64)made * step;
+    char vram[160];
+    VramText(vram, sizeof(vram));
+    Log("POOL TEST: took %d MB of graphics memory (SqueezeMB), as another program would - the budget the mod reads falls by it | %s",
+        made * 256, vram);
+}
+
+// No crash in Seconds since the device was set up: this test passes.
+static DWORD WINAPI PoolTestTimer(LPVOID param)
+{
+    ID3D12Device* dev = (ID3D12Device*)param;
+    int total = g_pt.run.seconds > 0 ? g_pt.run.seconds : g_pt.seconds, waited = 0;
+    if (g_pt.run.squeezeMB > 0 && g_pt.run.squeezeAt < total)
+    {
+        Sleep(g_pt.run.squeezeAt * 1000);
+        waited = g_pt.run.squeezeAt;
+        PtSqueeze(dev, g_pt.run.squeezeMB);
+    }
+    dev->Release();
+    Sleep((total - waited) * 1000);
     PoolTestEnd(NULL, S_OK, NULL);
     return 0;
 }
