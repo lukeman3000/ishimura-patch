@@ -152,6 +152,7 @@ struct TestRun
     bool noPrewarm = false;         // NoPrewarm: no blocks made when the device appears: only once the game asks
     bool noGrower = false;          // NoGrower: no blocks made ahead of need: only when a pool runs dry
     int  seconds = 0;               // Seconds: this launch's length (0: [Test] Seconds)
+    int  afterMark = 0;             // AfterMark: end this many seconds after the player's latest mark; Seconds only applies until the first
     int  squeezeMB = 0, squeezeAt = 0;   // SqueezeMB, SqueezeAt: take this much graphics memory this many seconds in
 };
 struct PoolTest
@@ -162,6 +163,7 @@ struct PoolTest
     const TestRun* v = NULL;          // null: no test this launch
     char          state[MAX_PATH] = {}, out[MAX_PATH] = {};   // the test file; the desktop folder (with its slash)
     volatile LONG ended = 0, residencyPooled = 0;
+    volatile LONGLONG lastMark = 0;   // when the player last pressed the mark key (0: not yet)
 };
 static PoolTest g_pt;
 static void PoolTestStart(const char* gameDir);
@@ -3418,6 +3420,8 @@ static DWORD WINAPI QueueStatsThread(LPVOID)
 //           texture pool cap), and the pools' insides: PoolGpu, PoolCpu,
 //           PoolKinds, PoolNoUav, PoolHeapOnly, SkipResidency, ZeroedHeaps,
 //           NoPrewarm, NoGrower (TestRun); Seconds (this launch's length);
+//           AfterMark: end this many seconds after the mark key instead (a
+//           later press restarts it; Seconds is the limit until a first press);
 //           SqueezeMB + SqueezeAt: take that much graphics memory that many
 //           seconds in, as another program (OBS, a browser) would - the game's
 //           budget falls by it (the texture pool test)
@@ -3465,6 +3469,7 @@ static TestRun PtRunName(int n)
     r.noPrewarm = key("NoPrewarm", 0) != 0;
     r.noGrower = key("NoGrower", 0) != 0;
     r.seconds = GetPrivateProfileIntA(sec, "Seconds", 0, g_pt.state);
+    r.afterMark = key("AfterMark", 0);
     r.squeezeMB = key("SqueezeMB", 0);
     r.squeezeAt = key("SqueezeAt", 120);
     return r;
@@ -3777,7 +3782,17 @@ static DWORD WINAPI PoolTestTimer(LPVOID param)
         PtSqueeze(dev, g_pt.run.squeezeMB);
     }
     dev->Release();
-    Sleep((total - waited) * 1000);
+    if (g_pt.run.afterMark > 0)
+    {
+        LONGLONG t0 = Now();
+        for (;;)
+        {
+            Sleep(250);
+            LONGLONG mark = g_pt.lastMark, now = Now();
+            if (mark ? now - mark >= g_pt.run.afterMark * g_qpcFreq : now - t0 >= (total - waited) * g_qpcFreq) break;
+        }
+    }
+    else Sleep((total - waited) * 1000);
     PoolTestEnd(NULL, S_OK, NULL);
     return 0;
 }
@@ -4775,6 +4790,7 @@ static DWORD WINAPI KeyThread(LPVOID)
             SYSTEMTIME st;
             GetLocalTime(&st);
             LONGLONG press = Now();
+            InterlockedExchange64(&g_pt.lastMark, press);
             Log2("MARK %d by the player at %02d:%02d:%02d (%.0f ms)", ++marks, st.wHour, st.wMinute, st.wSecond,
                 Ms(press - g_qpc0));
             if (pendingCount < 16) pending[pendingCount++] = { marks, press };
