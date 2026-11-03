@@ -1990,7 +1990,8 @@ static HRESULT STDMETHODCALLTYPE h_Enqueue(ID3D12Device* d, D3D12_RESIDENCY_FLAG
 // back down; the rest pass as asked.
 // The game's priority calls: how many, and the time the mod's own bookkeeping adds to them (handhelds make
 // ~1,300-4,000 a second all session, Q34) - D3D12's own time in the call is left out.
-static volatile LONG g_prioCalls = 0;
+static void ModuleOf(const void* addr, char* out, size_t outSize, UINT_PTR* base);
+static volatile LONG g_prioCalls = 0, g_prioFailed = 0, g_prioFailedEver = 0;
 static volatile LONGLONG g_prioOwnTicks = 0;
 static thread_local LONGLONG t_srpInner = 0;
 static HRESULT SrpOrig(ID3D12Device* d, UINT n, ID3D12Pageable* const* objs, const D3D12_RESIDENCY_PRIORITY* pr)
@@ -2060,6 +2061,28 @@ static HRESULT STDMETHODCALLTYPE h_SetResidencyPriority(ID3D12Device* d, UINT n,
     LONGLONG t0 = Now();
     t_srpInner = 0;
     HRESULT hr = SrpBody(d, n, objs, pr);
+    // A failed call on memory that isn't the mod's goes back as success. With this hook in place some of these calls
+    // come back E_INVALIDARG (cause unknown), and XeSS frame generation won't start on that: createSwapChain fails with
+    // E_ACCESSDENIED (neuencho, RX 9070 XT, I15; test builds 11-02: 8 starts, every other form of the hook crashes). A
+    // priority is only a hint to Windows, so nothing is lost. Calls with pooled resources in them keep their result.
+    if (hr == E_INVALIDARG && objs)
+    {
+        bool ours = false;
+        for (UINT i = 0; i < n; ++i) if (PtPooled(objs[i])) { ours = true; break; }
+        if (!ours)
+        {
+            InterlockedIncrement(&g_prioFailed);
+            if (InterlockedIncrement(&g_prioFailedEver) == 1)
+            {
+                char mod[MAX_PATH] = "?"; UINT_PTR base = 0;
+                void* ret = _ReturnAddress();
+                ModuleOf(ret, mod, sizeof(mod), &base);
+                Log("PRIORITY: a call from %s+0x%llX failed (E_INVALIDARG) on memory that isn't the mod's - reported to the caller as OK, and from here on",
+                    strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod, (unsigned long long)((UINT_PTR)ret - base));
+            }
+            hr = S_OK;
+        }
+    }
     InterlockedIncrement(&g_prioCalls);
     InterlockedAdd64(&g_prioOwnTicks, Now() - t0 - t_srpInner);
     return hr;
@@ -2282,10 +2305,10 @@ static void OnFrame()
                 long calls = (long)InterlockedExchange(&g_prioCalls, 0);
                 Log2("PRIORITY 30 s: the game set %ld on pooled resources (minimum %ld, low %ld, normal %ld, high %ld, maximum %ld), "
                      "%ld on others | blocks changed %ld times | blocks now: minimum %.0f MB, low %.0f, normal %.0f, high %.0f, maximum %.0f"
-                     " | %ld call%s, %.2f ms of the mod's own bookkeeping in them",
+                     " | %ld call%s, %.2f ms of the mod's own bookkeeping in them, %ld failed and reported as OK",
                      asked, g_sub.prioAsked[0], g_sub.prioAsked[1], g_sub.prioAsked[2], g_sub.prioAsked[3], g_sub.prioAsked[4],
                      g_sub.prioOthers, g_sub.prioChanged, mb[0], mb[1], mb[2], mb[3], mb[4],
-                     calls, calls == 1 ? "" : "s", Ms(InterlockedExchange64(&g_prioOwnTicks, 0)));
+                     calls, calls == 1 ? "" : "s", Ms(InterlockedExchange64(&g_prioOwnTicks, 0)), (long)InterlockedExchange(&g_prioFailed, 0));
                 for (int i = 0; i < 5; ++i) InterlockedExchange(&g_sub.prioAsked[i], 0);
                 InterlockedExchange(&g_sub.prioOthers, 0);
                 InterlockedExchange(&g_sub.prioChanged, 0);
