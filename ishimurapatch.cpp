@@ -3165,7 +3165,9 @@ static DWORD WINAPI ProbeWatchThread(LPVOID)
 // beat the hook (D3D12 returns the one device per adapter either way).
 // ----------------------------------------------------------------------------
 typedef HRESULT (WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
-static PFN_D3D12CreateDevice o_D3D12CreateDevice;
+static PFN_D3D12CreateDevice o_D3D12CreateDevice;      // the d3d12.dll the mod's LoadLibrary found
+static PFN_D3D12CreateDevice o_D3D12CreateDeviceSys;   // Windows' own, when that was a replacement (I16)
+static volatile LONG g_foreignCalls = 0;               // calls the replacement's export saw
 static volatile LONG g_devicePatched = 0;
 static bool DeviceReady() { return g_devicePatched != 0; }
 
@@ -3702,8 +3704,8 @@ static void PoolTestEnd(const char* crashName, HRESULT reason, const char* crash
     else
         _snprintf_s(result, sizeof(result), _TRUNCATE, "no crash in %.0f s", upS);
     _snprintf_s(result + strlen(result), sizeof(result) - strlen(result), _TRUNCATE,
-        " | %ld resources pooled, %ld fell back | %ld residency calls on pooled resources | texture pool cap %ld, remembered low %d MB",
-        g_sub.made, g_sub.fellBack, g_pt.residencyPooled, g_autoPool, g_pm.lowMB);
+        " | %ld resources pooled, %ld fell back | %ld priority calls on pooled resources, %ld MakeResident/Evict | texture pool cap %ld, remembered low %d MB",
+        g_sub.made, g_sub.fellBack, g_sub.priorityMoved, g_pt.residencyPooled, g_autoPool, g_pm.lowMB);
     if (g_ptd.on)
     {
         PtDrain();
@@ -4287,25 +4289,42 @@ static void PatchDevice(ID3D12Device* dev, const char* how)
     if (t) CloseHandle(t); else dev->Release();
 }
 
-static HRESULT WINAPI h_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** pp)
+static HRESULT CreateDeviceBody(PFN_D3D12CreateDevice orig, const char* how, IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** pp)
 {
     if (!g_devicePatched)
     {
         EnableDred();   // before the device: DRED settings apply to devices made after them
         if (g_cfg.debugLayer && !g_ptd.on) PtEnableDebugLayer();
     }
-    HRESULT hr = o_D3D12CreateDevice(adapter, fl, riid, pp);
+    HRESULT hr = orig(adapter, fl, riid, pp);
     if (FAILED(hr) && pp && g_ptd.on && !g_devicePatched) PoolTestDebugFailed(hr);
     if (SUCCEEDED(hr) && pp && *pp && !g_devicePatched)
     {
         ID3D12Device* dev = NULL;
         if (SUCCEEDED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&dev))))
         {
-            PatchDevice(dev, "the game's D3D12CreateDevice");
+            PatchDevice(dev, how);
             dev->Release();
         }
     }
     return hr;
+}
+
+static HRESULT WINAPI h_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** pp)
+{
+    if (o_D3D12CreateDeviceSys) InterlockedIncrement(&g_foreignCalls);
+    return CreateDeviceBody(o_D3D12CreateDevice, "the game's D3D12CreateDevice", adapter, fl, riid, pp);
+}
+
+// With a replacement d3d12.dll in the game's folder (SCSKiller's, I16): the game's call can reach Windows' own
+// without passing through the replacement - sl.interposer.dll looks in the system folder itself (INFERENCE from its
+// strings; the log says which it was). Hooked as well, so the device is caught either way, on time.
+static HRESULT WINAPI h_D3D12CreateDeviceSys(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** pp)
+{
+    return CreateDeviceBody(o_D3D12CreateDeviceSys,
+                            g_foreignCalls ? "Windows' D3D12CreateDevice, through the replacement d3d12.dll"
+                                           : "Windows' D3D12CreateDevice, the replacement d3d12.dll saw no call",
+                            adapter, fl, riid, pp);
 }
 
 // If the game made its device before the hook went in, take the same
@@ -4315,7 +4334,7 @@ static DWORD WINAPI FallbackThread(LPVOID)
     for (int i = 0; i < 600 && !g_devicePatched; ++i) Sleep(100);
     if (g_devicePatched || !o_D3D12CreateDevice || !GetModuleHandleA("D3D12Core.dll")) return 0;
     ID3D12Device* dev = NULL;
-    if (SUCCEEDED(o_D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) && dev)
+    if (SUCCEEDED((o_D3D12CreateDeviceSys ? o_D3D12CreateDeviceSys : o_D3D12CreateDevice)(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) && dev)
     {
         PatchDevice(dev, "fallback (the game's device existed before the hook)");
         dev->Release();
@@ -4937,12 +4956,12 @@ static bool HookExport(const char* dll, const char* fn, void* detour, void** ori
     return s == MH_OK;
 }
 
-// The d3d12.dll the game will load: a replacement (a DXVK/vkd3d guide's, a wrapper's) makes the device hook late (I16).
-static void LogD3D12File()
+// The d3d12.dll the game will load, and whether it's a replacement (SCSKiller's, a wrapper's: I16).
+static bool LogD3D12File()
 {
     HMODULE m = GetModuleHandleA("d3d12.dll");
     char path[MAX_PATH] = "", sys[MAX_PATH] = "", ver[48] = "no version";
-    if (!m || !GetModuleFileNameA(m, path, MAX_PATH)) return;
+    if (!m || !GetModuleFileNameA(m, path, MAX_PATH)) return false;
     DWORD h = 0, size = GetFileVersionInfoSizeA(path, &h);
     if (size)
     {
@@ -4955,7 +4974,8 @@ static void LogD3D12File()
     }
     UINT n = GetSystemDirectoryA(sys, MAX_PATH);
     bool windows = n && _strnicmp(path, sys, n) == 0;
-    Log("d3d12.dll: %s (%s)%s", path, ver, windows ? "" : " - NOT Windows' own: the device hook may come late (I16)");
+    Log("d3d12.dll: %s (%s)%s", path, ver, windows ? "" : " - NOT Windows' own, so Windows' is hooked as well (I16)");
+    return n && !windows;
 }
 
 static DWORD WINAPI InitThread(LPVOID)
@@ -5076,7 +5096,13 @@ static DWORD WINAPI InitThread(LPVOID)
             Log("note: D3D12Core.dll already loaded at init - the device may predate the hook (fallback armed)");
         HookExport("d3d12.dll", "D3D12CreateDevice", (void*)h_D3D12CreateDevice,
                    (void**)&o_D3D12CreateDevice, "D3D12CreateDevice");
-        LogD3D12File();
+        if (LogD3D12File())
+        {
+            char sys[MAX_PATH] = "";
+            if (GetSystemDirectoryA(sys, MAX_PATH) && strcat_s(sys, sizeof(sys), "\\d3d12.dll") == 0)
+                HookExport(sys, "D3D12CreateDevice", (void*)h_D3D12CreateDeviceSys,
+                           (void**)&o_D3D12CreateDeviceSys, "D3D12CreateDevice (Windows' own)");
+        }
         HookExport("ntdll.dll", "NtReadFile", (void*)h_NtReadFile, (void**)&o_NtReadFile,
                    "file reads (NtReadFile, for [Advanced] DataReadMBs)");
         if (!g_cfg.reflex)
