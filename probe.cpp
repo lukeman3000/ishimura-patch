@@ -6,7 +6,7 @@
 //  once and unloads it, so a new probe needs no game restart. It must leave
 //  nothing behind (no threads, no hooks). Logging goes through the mod's log.
 //
-//  Current probe (generation 13): NvidiaReflexSettings' values and types.
+//  Current probe (generation 15): the streaming settings' fields and values.
 //  The settings inspector. Frostbite describes each class
 //  in a static type record (decoded from Dead Space.exe, 10/18):
 //    +0x00 name | +0x0E u16 size | +0x28 runtime type | +0x32 u16 field count
@@ -313,25 +313,44 @@ static void ApplySettingsFile()
     fclose(f);
 }
 
-// Generation 14: Dx12DisplaySettings' Reflex fields (13: NvidiaReflexSettings' live values and field types (for an
-// [Engine] Reflex switch).
+// Generation 15 (14: Dx12DisplaySettings' Reflex fields): every field of the
+// streaming settings classes, with its type and live value, about two minutes
+// into a launch (the engine rewrites some settings in the first minute).
+static void DumpClassValues(const char* cls)
+{
+    static FieldDesc fields[256];
+    BYTE* objs[8];
+    BYTE* rec = FindTypeRecord(cls);
+    UINT16 size = 0; UINT64 rt = 0;
+    int nf = rec ? ReadFields(rec, fields, 256, &size, &rt) : 0;
+    int n = nf ? FindObjectsByType(cls, objs, 8) : 0;
+    Log("SETTINGS: %s: %d object%s, %d fields%s", cls, n, n == 1 ? "" : "s", nf, rec ? "" : " (class record NOT FOUND)");
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < nf; ++i)
+        {
+            char t[48];
+            TypeName(fields[i].type, t, sizeof(t));
+            BYTE v[4] = {};
+            SafeRead(objs[j] + fields[i].off, v, 4);
+            if (!strcmp(t, "Boolean"))      Log("SETTINGS:   %p %s.%s (%s) = %u", objs[j], cls, fields[i].name, t, v[0]);
+            else if (!strcmp(t, "Float32")) Log("SETTINGS:   %p %s.%s (%s) = %g", objs[j], cls, fields[i].name, t, *(float*)v);
+            else if (!strcmp(t, "Int32") || !strcmp(t, "Uint32"))
+                                            Log("SETTINGS:   %p %s.%s (%s) = %d", objs[j], cls, fields[i].name, t, *(INT32*)v);
+            else                            Log("SETTINGS:   %p %s.%s (%s)", objs[j], cls, fields[i].name, t[0] ? t : "?");
+        }
+}
+
 extern "C" __declspec(dllexport) void ProbeRun(const ProbeApi* api)
 {
     g_api = *api;
     ImgInit();
-    BYTE* objs[8];
-    static FieldDesc fields[256];
-    BYTE* rec = FindTypeRecord("Dx12DisplaySettings");
-    UINT16 size = 0; UINT64 rt = 0;
-    int nf = rec ? ReadFields(rec, fields, 256, &size, &rt) : 0;
-    int n = FindObjectsByType("Dx12DisplaySettings", objs, 8);
-    Log("SETTINGS: Dx12DisplaySettings: %d object%s, %d fields", n, n == 1 ? "" : "s", nf);
-    for (int j = 0; j < n; ++j)
-        for (int i = 0; i < nf; ++i)
-            if (strstr(fields[i].name, "Reflex") || strstr(fields[i].name, "Latency") || strstr(fields[i].name, "Sleep"))
-            {
-                BYTE v = 0; SafeRead(objs[j] + fields[i].off, &v, 1);
-                char t[48]; TypeName(fields[i].type, t, sizeof(t));
-                Log("SETTINGS:   %p +0x%03X %s (%s) = %u", objs[j], fields[i].off, fields[i].name, t, v);
-            }
+    Sleep(100000);
+    static const char* const CLASSES[] = {
+        "TextureStreamingSettings", "MeshStreamingSettings", "FlurryLoaderSettings", "ScatterStreamerSettings",
+        "ResourceManagerSettings", "StreamingDataCacheSettings", "ZoneStreamerSettings", "GridStreamingSettings",
+        "PathfindingGridStreamingSettings", "BlueprintBundleSettings", "BundleRefLoaderSettings",
+        "TerrainStreamingSettings", "StrandHairStreamingSettings",
+    };
+    for (const char* c : CLASSES) DumpClassValues(c);
+    Log("SETTINGS: done");
 }
