@@ -108,6 +108,15 @@ struct Files
     bool    iniCreated = false;
 };
 static Files g_files;
+static bool g_wineMode = false;
+
+// Proton/Wine exports wine_get_version from ntdll; vkd3d-proton does its own
+// resource suballocation, so the extra heaps only cause freezes there.
+static bool DetectWine()
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    return nt && GetProcAddress(nt, "wine_get_version") != NULL;
+}
 
 struct Config
 {
@@ -503,6 +512,7 @@ static void LoadConfig()
     _snprintf_s(g_files.memPath, sizeof(g_files.memPath), _TRUNCATE, "%sishimurapatch_memory.txt", dir);
     GetLocalTime(&g_files.started);
     PoolTestStart(dir);
+    g_wineMode = DetectWine();
 
     if (GetFileAttributesA(g_files.iniPath) == INVALID_FILE_ATTRIBUTES)
     {
@@ -512,9 +522,19 @@ static void LoadConfig()
             fputs(DEFAULT_INI, f);
             fclose(f);
             g_files.iniCreated = true;
+            if (g_wineMode)
+            {
+                WritePrivateProfileStringA(INI_FIX, KEY_SUBALLOCATE, "0", g_files.iniPath);
+                WritePrivateProfileStringA(INI_FIX, "ToggleKey", "", g_files.iniPath);
+            }
         }
     }
     ReadConfig(g_cfg, Config());    // every key; a missing one = its default
+    if (g_wineMode)
+    {
+        g_cfg.suballocate = 0;
+        g_cfg.toggleKey[0] = 0;
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -4826,6 +4846,11 @@ static void LoadConfigLive()
         Config fb; fb.logging = g_cfg.logging;
         ReadConfig(c, fb);
     }
+    if (g_wineMode)
+    {
+        c.suballocate = 0;
+        c.toggleKey[0] = 0;
+    }
     if (c.logging >= 3 && !g_ring) { if (g_cfg.logging < 3) Log("config: Logging = 3 takes effect next launch"); c.logging = g_cfg.logging; }
     if (c.logging != g_cfg.logging)
     {
@@ -4996,6 +5021,9 @@ static bool LogD3D12File()
 
 static DWORD WINAPI InitThread(LPVOID)
 {
+    // Created from DllMain while the loader lock is still held; under Wine/Proton
+    // starting LoadLibrary immediately can overflow the loader's SEH stack (issue #2).
+    Sleep(100);
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpcFreq = f.QuadPart;
     g_qpc0 = Now();
     LoadConfig();
@@ -5027,6 +5055,8 @@ static DWORD WINAPI InitThread(LPVOID)
         Log("config: TESTING - FakeVramMB = %d | DebugLayer = %d", g_cfg.fakeVramMB, g_cfg.debugLayer);
     for (int i = 0; i < g_cfg.nEngine; ++i)
         Log("config:   %s.%s = %s", g_cfg.engine[i].cls, g_cfg.engine[i].fld, g_cfg.engine[i].val);
+    if (g_wineMode)
+        Log("wine/proton detected: Suballocate forced off, ToggleKey disabled for vkd3d-proton");
 #endif
     {
         char exe[MAX_PATH] = {};
