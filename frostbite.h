@@ -7,10 +7,13 @@
 //    +0x38 runtime super | +0x40 field array
 //  24-byte field records: +0x00 name, +0x0E u16 offset, +0x10 runtime type;
 //  a runtime type's +0x00 points at its static record (so its name).
-//  Live settings objects carry no type pointer and aren't reachable by name
-//  (lookups are by hash); they are found by shape: a vtable in .link first,
-//  the Boolean block all 0/1, known switches on, sane counts. Each class has
-//  two such objects, the configured one and the engine's defaults.
+//  Live settings objects aren't reachable by name (lookups are by hash):
+//  a live object starts with its vtable and runtime type, and every settings
+//  vtable's slot 0 returns that runtime type (so the class name comes from
+//  the static record); the structural shape scan is the other way in. Both
+//  checks work on any section of the image, not just named ones: the EA App
+//  build keeps the static records and vtables in sections with other names
+//  (and decrypts most of the image only in memory).
 //
 //  The including file defines Log(fmt, ...) before including this.
 // ============================================================================
@@ -69,10 +72,77 @@ static bool SecReadable(const ImgSec& s)
     return strcmp(s.name, ".00cfg") && strcmp(s.name, ".arch") && strcmp(s.name, ".xcode");
 }
 
-// The static record of a class, by name: the string, then the .srdata record
-// pointing at it whose field array is an image pointer.
+// A static record has the class name at +0x00, u16 size at +0x0E, u16 field
+// count at +0x32 and the field array at +0x40; every field record carries an
+// image string name and an offset inside the class. This holds on both the
+// Steam build (.srdata) and the EA App build (records are in another section
+// once the image is decrypted in memory).
+static bool TypeRecordOk(BYTE* rec, UINT64 name)
+{
+    UINT64 rn = 0, fa = 0;
+    UINT16 sz = 0, nf = 0;
+    if (!SafeRead(rec, &rn, 8) || rn != name) return false;
+    if (!SafeRead(rec + 0x0E, &sz, 2) || !SafeRead(rec + 0x32, &nf, 2) || !SafeRead(rec + 0x40, &fa, 8)) return false;
+    if (!InImage(fa) || sz == 0 || nf == 0 || nf > 1024) return false;
+    for (int i = 0; i < nf; ++i)
+    {
+        BYTE f[24];
+        if (!SafeRead((BYTE*)fa + i * 24, f, 24)) return false;
+        char nb[2];
+        if (!InImage(*(UINT64*)f) || *(UINT16*)(f + 0x0E) >= sz || !SafeStr(*(UINT64*)f, nb, sizeof(nb))[0]) return false;
+    }
+    return true;
+}
+
+static BYTE* FindRecordIn(int k, UINT64 sva)
+{
+    UINT64* r = (UINT64*)g_secs[k].p;
+    SIZE_T cnt = g_secs[k].n / 8;
+    __try
+    {
+        for (SIZE_T j = 0; j + 9 < cnt; ++j)
+            if (r[j] == sva && InImage(r[j + 8]) && TypeRecordOk((BYTE*)&r[j], sva)) return (BYTE*)&r[j];
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return NULL;
+}
+
+// The static record of a class, by name: the string, then the record pointing
+// at it whose field array is an image pointer. Steam keeps the records in
+// .srdata, so try that first (small and fast); the EA App build has no type
+// record there, so search every readable section.
+struct RecCache { char cls[96]; BYTE* rec; };
+static RecCache g_recCache[32];
+static int      g_nRecCache = 0;
+static volatile LONG g_recCacheLock = 0;
+
+static BYTE* RecCacheGet(const char* cls)
+{
+    BYTE* rec = NULL;
+    while (InterlockedExchange(&g_recCacheLock, 1)) Sleep(0);
+    for (int i = 0; i < g_nRecCache; ++i)
+        if (!strcmp(g_recCache[i].cls, cls)) { rec = g_recCache[i].rec; break; }
+    InterlockedExchange(&g_recCacheLock, 0);
+    return rec;
+}
+
+static void RecCachePut(const char* cls, BYTE* rec)
+{
+    while (InterlockedExchange(&g_recCacheLock, 1)) Sleep(0);
+    int i = 0;
+    while (i < g_nRecCache && strcmp(g_recCache[i].cls, cls)) ++i;
+    if (i == g_nRecCache && g_nRecCache < 32)
+    {
+        strncpy_s(g_recCache[i].cls, sizeof(g_recCache[i].cls), cls, _TRUNCATE);
+        ++g_nRecCache;
+    }
+    if (i < g_nRecCache) g_recCache[i].rec = rec;
+    InterlockedExchange(&g_recCacheLock, 0);
+}
+
 static BYTE* FindTypeRecord(const char* cls)
 {
+    if (BYTE* cached = RecCacheGet(cls)) return cached;
     size_t len = strlen(cls) + 1;
     for (int i = 0; i < g_nsecs; ++i)
     {
@@ -84,14 +154,15 @@ static BYTE* FindTypeRecord(const char* cls)
             {
                 if (*q != (BYTE)cls[0] || q[-1] != 0 || memcmp(q, cls, len)) continue;
                 UINT64 sva = (UINT64)q;
-                for (int k = 0; k < g_nsecs; ++k)
-                {
-                    if (strcmp(g_secs[k].name, ".srdata")) continue;
-                    UINT64* r = (UINT64*)g_secs[k].p;
-                    SIZE_T cnt = g_secs[k].n / 8;
-                    for (SIZE_T j = 0; j + 9 < cnt; ++j)
-                        if (r[j] == sva && InImage(r[j + 8])) return (BYTE*)&r[j];
-                }
+                BYTE* rec = NULL;
+                for (int pass = 0; pass < 2 && !rec; ++pass)
+                    for (int k = 0; k < g_nsecs && !rec; ++k)
+                    {
+                        bool sr = !strcmp(g_secs[k].name, ".srdata");
+                        if (pass == 0 ? !sr : (!SecReadable(g_secs[k]) || sr)) continue;
+                        rec = FindRecordIn(k, sva);
+                    }
+                if (rec) { RecCachePut(cls, rec); return rec; }
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -161,6 +232,25 @@ static const char* TypeName(UINT64 rt, char* buf, size_t n)
     return SafeStr(name, buf, n);
 }
 
+// Every settings vtable's slot 0 is the same accessor, "mov rax,[rcx+8]; ret",
+// returning the object's runtime type (probe generations 6-8, 10/19). The
+// name-to-type registry entries also pair an image pointer with a type, but
+// their "vtable" points at the class name, so the slot 0 check tells them
+// apart. The vtable's section name doesn't matter (Steam: .link, EA: another
+// section once unpacked); the code pattern and the type name do.
+static bool IsTypeAccessor(UINT64 fn)
+{
+    static const BYTE code[5] = { 0x48, 0x8B, 0x41, 0x08, 0xC3 };
+    BYTE b[5];
+    return InImage(fn) && SafeRead((void*)fn, b, 5) && !memcmp(b, code, 5);
+}
+
+static bool IsSettingsVtable(UINT64 vt)
+{
+    UINT64 fn = 0;
+    return InImage(vt) && SafeRead((void*)vt, &fn, 8) && IsTypeAccessor(fn);
+}
+
 // A structural fingerprint: an image pointer first (the vtable), a block of
 // Boolean fields that are all 0 or 1, some switches that must be on, and
 // count fields that must be small and positive. No guessed config values.
@@ -212,39 +302,26 @@ static int FindObjects(const Shape& sh, BYTE** objs, int max)
     ScanMemory([&](BYTE* p, SIZE_T len) { return ShapeChunk(sh, p, len, all, 32, hits); }, st);
     int n = 0;
     for (int j = 0; j < hits && n < max; ++j)
-    {
-        const ImgSec* vs = SecOf((void*)*(UINT64*)all[j]);
-        if (vs && !strcmp(vs->name, ".link")) objs[n++] = all[j];
-    }
+        if (IsSettingsVtable(*(UINT64*)all[j])) objs[n++] = all[j];
     return n;
 }
 
 // Any settings object by its class name. A live settings object starts with
-// its vtable (in .link) and its runtime type (in .debug); every settings
-// vtable's slot 0 is the same accessor, "mov rax,[rcx+8]; ret", returning that
-// type (probe generations 6-8, 10/19). The name-to-type registry entries also
-// pair a .link and a .debug pointer, but their "vtable" points at the class
-// name, so the slot 0 check tells them apart.
-static bool IsTypeAccessor(UINT64 fn)
-{
-    static const BYTE code[5] = { 0x48, 0x8B, 0x41, 0x08, 0xC3 };
-    BYTE b[5];
-    return InImage(fn) && SafeRead((void*)fn, b, 5) && !memcmp(b, code, 5);
-}
-
-static bool TypedChunk(const char* cls, BYTE* p, SIZE_T n, BYTE** found, int max, int& hits,
-                       const ImgSec* link, const ImgSec* dbg)
+// its vtable and its runtime type; the vtable's slot 0 accessor returns that
+// runtime type, whose static record names the class. Both pointers are in the
+// image, in whichever section the build put them (Steam: .link / .debug, EA
+// App: another section once unpacked in memory).
+static bool TypedChunk(const char* cls, BYTE* p, SIZE_T n, BYTE** found, int max, int& hits)
 {
     __try
     {
         for (SIZE_T i = 0; i + 16 <= n; i += 8)
         {
-            BYTE* vt = *(BYTE**)(p + i);
-            BYTE* ty = *(BYTE**)(p + i + 8);
-            if (vt < link->p || vt + 8 > link->p + link->n || ty < dbg->p || ty >= dbg->p + dbg->n) continue;
-            if (!IsTypeAccessor(*(UINT64*)vt)) continue;
+            UINT64 vt = *(UINT64*)(p + i);
+            UINT64 ty = *(UINT64*)(p + i + 8);
+            if (!IsSettingsVtable(vt) || !InImage(ty)) continue;
             char tn[96];
-            if (strcmp(TypeName((UINT64)ty, tn, sizeof(tn)), cls)) continue;
+            if (strcmp(TypeName(ty, tn, sizeof(tn)), cls)) continue;
             if (hits < max) found[hits++] = p + i;
         }
         return true;
@@ -254,16 +331,9 @@ static bool TypedChunk(const char* cls, BYTE* p, SIZE_T n, BYTE** found, int max
 
 static int FindObjectsByType(const char* cls, BYTE** objs, int max)
 {
-    const ImgSec *link = NULL, *dbg = NULL;
-    for (int i = 0; i < g_nsecs; ++i)
-    {
-        if (!strcmp(g_secs[i].name, ".link")) link = &g_secs[i];
-        if (!strcmp(g_secs[i].name, ".debug")) dbg = &g_secs[i];
-    }
-    if (!link || !dbg) return 0;
     int hits = 0;
     ScanStats st;
-    ScanMemory([&](BYTE* p, SIZE_T len) { return TypedChunk(cls, p, len, objs, max, hits, link, dbg); }, st);
+    ScanMemory([&](BYTE* p, SIZE_T len) { return TypedChunk(cls, p, len, objs, max, hits); }, st);
     int n = 0;
     for (int j = 0; j < hits; ++j) if (!SecOf(objs[j])) objs[n++] = objs[j];   // heap objects only
     return n;
